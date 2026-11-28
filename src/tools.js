@@ -23,6 +23,7 @@ import {
   WECHAT_STICKER, DEFAULT_STICKER_RULES, DEFAULT_RULE_PROSE, STICKER_RULE_FIELDS, STICKER_RULE_BY_KEY,
   normalizeStickerRules, resolveStickerRules,
 } from './sticker.js'
+import { CONFIG_FIELDS, validateConfigPatch } from './config-fields.js'
 
 /** 工具错误：带上下一步怎么做。 */
 function fail(message, hint = '') {
@@ -282,7 +283,7 @@ const SKIN_FIELD_DESC = {
 
 /**
  * 全局参数的说明表（键名与 host.js 的 Config 一一对应）。
- * `gzh_config_get` 按它挑字段、给提示；这些参数只能在宿主插件详情页改。
+ * `gzh_config_get` 按它挑字段、给提示；面板「设置 → 全局参数」与 `gzh_config_set` 改的是同一份数据。
  */
 const CONFIG_HINTS = {
   enabled: '插件总开关；false 时所有 gzh_* 工具拒绝执行',
@@ -366,10 +367,11 @@ async function uploadOne(client, source, { maxBytes, maxEdge, upload, outDir, co
 /**
  * 注册工具。
  * @param {import('@deepseek-ai/cordis').Context} ctx
- * @param {{ config: () => object, store: object, desk: object, log: (...a: any[]) => void }} deps
+ * @param {{ config: () => object, store: object, desk: object, log: (...a: any[]) => void,
+ *   saveConfig?: (values: object, resets: string[]) => Promise<void>, configWritable?: () => boolean }} deps
  */
 export function registerTools(ctx, deps) {
-  const { store, desk } = deps
+  const { store, desk, saveConfig, configWritable } = deps
   const cfg = () => deps.config()
 
   /** 账号解析：显式 key → defaultAccount；缺关键字段直接拒。 */
@@ -575,27 +577,79 @@ export function registerTools(ctx, deps) {
     },
   })
 
-  /* -------------------------------- 全局参数（只读） -------------------------------- */
+  /* -------------------------------- 全局参数（读与写，面板同一条路） -------------------------------- */
+
+  /** 面板与工具都只认这张表：字段、范围、默认值都在 config-fields.js 里，这里不再抄一遍。 */
+  const pickConfig = () => {
+    const config = cfg()
+    const picked = {}
+    for (const key of Object.keys(CONFIG_HINTS)) picked[key] = config[key] ?? null
+    return picked
+  }
 
   register({
     name: 'gzh_config_get',
-    description: '读插件全局参数（enabled/defaultAccount/defaultLayout/mediaDeskDir/dataDir/autoDigest/allowDirectApi/maxImageMb/imageMaxEdge/pythonPath/timeoutMs，以及贴图形式规范的全局默认 stickerMinImages/stickerMaxImages/stickerTitleMax/stickerTextMax）、各数据文件位置、以及压图引擎是否可用。这些参数不在这里改——它们在宿主「插件详情页 → 配置」里；本工具只读，给面板和排障用。',
+    description: '读插件全局参数（enabled/defaultAccount/defaultLayout/mediaDeskDir/dataDir/autoDigest/allowDirectApi/maxImageMb/imageMaxEdge/pythonPath/timeoutMs，以及贴图形式规范的全局默认 stickerMinImages/stickerMaxImages/stickerTitleMax/stickerTextMax）、各数据文件位置、以及压图引擎是否可用。要改用 gzh_config_set（和面板「设置 → 全局参数」是同一张表、同一套校验）。',
     parameters: {},
     async execute() {
-      const config = cfg()
-      const picked = {}
-      for (const key of Object.keys(CONFIG_HINTS)) picked[key] = config[key] ?? null
       return {
         ok: true,
-        config: picked,
+        config: pickConfig(),
         hints: CONFIG_HINTS,
         files: {
           accountsFile: store.accountsFile, skinsFile: store.skinsFile,
           rendersFile: store.rendersFile, ledgerFile: store.ledgerFile, outDir: store.outDir,
         },
-        engine: compressorStatus(config),
-        editableAt: 'DSH 设置 → 插件 → 公众号草稿推送 → 配置',
-        hint: '账号与皮肤在这里改（gzh_account_set / gzh_skin_set）；全局参数只能在宿主插件详情页改，改完自动生效。',
+        engine: compressorStatus(cfg()),
+        canEdit: typeof saveConfig === 'function' && (configWritable === undefined || configWritable() === true),
+        editableAt: '面板 设置 → 全局参数，或 gzh_config_set；宿主「设置 → 插件 → 公众号草稿推送 → 配置」是同一份数据',
+        hint: '账号与皮肤在这里改（gzh_account_set / gzh_skin_set）；全局参数用 gzh_config_set。改完 volatile 项就地生效，只有 dataDir/mediaDeskDir 会让插件重启一次。',
+      }
+    },
+  })
+
+  register({
+    name: 'gzh_config_set',
+    description: [
+      '改插件全局参数（面板「设置 → 全局参数」写的是同一份数据）。只传要改的键，其余不动：',
+      ...CONFIG_FIELDS.map(row => `  - ${row.key}（${row.label}，${row.type === 'boolean' ? '开/关'
+        : row.type === 'number' ? `数字 ${row.min}~${row.max}` : row.type === 'account' ? '账号 key'
+          : row.type === 'skin' ? '皮肤 key' : '文本'}，默认 ${JSON.stringify(row.default)}）：${row.description}`),
+      '填 null 或空串 = 这一项恢复 schema 默认。贴图那四项是「形式规范」的全局档：账号上的 sticker 块能逐项盖掉它，单次调用参数又能盖过账号；微信硬上限（标题 32 字、一次 20 张图、摘要 120 字）不在这里配，force 也绕不过。',
+      '值没变不会写盘，也不会平白重启；改 dataDir / mediaDeskDir 会让插件重新加载一次（台账与渲染产物都跟着目录走）。被更高层配置（cordis.patch.yml）固定的值，宿主会拒绝写入并把原因原样返回。',
+    ].join('\n'),
+    parameters: {
+      patch: {
+        type: 'object',
+        description: '只放要改的键，例如 { stickerMinImages: 4, autoDigest: false }；值传 null = 恢复默认。',
+        additionalProperties: true,
+      },
+    },
+    async execute({ patch }) {
+      if (typeof saveConfig !== 'function') {
+        throw fail('这个宿主没给写全局参数的通道（configEditor 服务）',
+          '到 DSH 设置 → 插件 → 公众号草稿推送 → 配置 里改；只是想要某个号少几张图的话，gzh_account_set 的 sticker 块就够了')
+      }
+      const checked = validateConfigPatch(patch, {
+        current: cfg(),
+        accounts: Object.keys(store.readAccounts()),
+        skins: listSkins(store.readSkins()).map(row => row.key),
+      })
+      if (checked.changes.length === 0) {
+        return { ok: true, changed: 0, message: '没有要保存的改动（给的值和现在一样）', config: pickConfig() }
+      }
+      await saveConfig(checked.values, checked.resets)
+      const detail = checked.changes.map(row => `${row.label}=${row.reset === true ? '默认' : row.value}`).join('，')
+      deps.log?.(`gzh: 全局参数已保存（工具）：${detail}`)
+      return {
+        ok: true,
+        changed: checked.changes.length,
+        saved: detail,
+        restartNeeded: checked.restart,
+        config: pickConfig(),
+        hint: checked.restart === true
+          ? '改了目录，插件会重新加载一次：等几秒再调工具，新的台账在读目录下面'
+          : '已生效；贴图规则的生效顺序是 本次调用参数 > 账号 sticker > 这里 > 内置默认',
       }
     },
   })

@@ -19,6 +19,7 @@ import { extname, resolve, sep } from 'node:path'
 import { listSkins, migrateSkinKey, resolveSkin } from './layout.js'
 import { compressorStatus } from './image.js'
 import { resolveStickerRules, DEFAULT_RULE_PROSE, WECHAT_STICKER, STICKER_RULE_FIELDS } from './sticker.js'
+import { CONFIG_FIELDS, validateConfigPatch } from './config-fields.js'
 
 export const ROUTE_PREFIX = '/gzh-api'
 
@@ -76,10 +77,11 @@ function safePreview(file, outDir) {
 /**
  * 组装 handler。
  * @param {{ api: { call: Function, names: Function }, store: object, desk?: object,
- *           config?: Function, log?: Function, getOrigin?: Function }} deps
+ *           config?: Function, log?: Function, getOrigin?: Function,
+ *           saveConfig?: Function, configWritable?: Function }} deps
  * @returns {{ prefix: string, handler: Function, token: string }}
  */
-export function createApiRoutes({ api, store, desk, config, log, getOrigin }) {
+export function createApiRoutes({ api, store, desk, config, log, getOrigin, saveConfig, configWritable }) {
   const token = randomUUID()
   const settings = typeof config === 'function' ? config : () => ({})
 
@@ -94,6 +96,9 @@ export function createApiRoutes({ api, store, desk, config, log, getOrigin }) {
     const custom = store.readSkins()
     const skinRows = listSkins(custom)
     const knownSkins = new Set(skinRows.map(row => row.key))
+    // 面板能不能直接写配置，取决于宿主给不给 configEditor、以及能不能定位到本插件的 row。
+    // 写不了也得在页面上说清楚去哪改，别让人对着一堆输不进去的框发呆。
+    const writable = typeof saveConfig === 'function' && (configWritable === undefined || configWritable() === true)
     let listed = { dir: '', stateFile: '', missing: true, items: [], error: '' }
     try {
       if (desk !== undefined && desk !== null) listed = { error: '', ...listed, ...desk.list() }
@@ -113,7 +118,21 @@ export function createApiRoutes({ api, store, desk, config, log, getOrigin }) {
         imageMaxEdge: cfg.imageMaxEdge ?? 1440,
         timeoutMs: cfg.timeoutMs ?? 60000,
       },
-      configNote: '全局参数在宿主「设置 → 插件 → 公众号草稿推送 → 配置」里改，存完自动生效；这里只读。',
+      // 面板直接编辑全局参数用的字段表：类型、范围、默认值、说明都来自 config-fields.js，
+      // 与宿主页那份 schema 同源，所以前端一个数字都不用抄，也不会出现「页面说能填 30、宿主拒了」。
+      configFields: CONFIG_FIELDS.map(row => ({
+        key: row.key, label: row.label, type: row.type, group: row.group, ruleKey: row.ruleKey,
+        hint: row.hint, description: row.description, default: row.default,
+        min: row.min, max: row.max, step: row.step,
+        restart: row.restart === true, path: row.path === true,
+        // 皮肤按「生效值」下发：profile 里可能还存着旧皮肤名，面板那个下拉里只有能选的 key
+        value: row.type === 'skin' ? migrateSkinKey(String(cfg[row.key] ?? row.default)) : cfg[row.key] ?? row.default,
+      })),
+      // 面板据此决定是渲染输入框还是只读文案；写不了的时候把退路写在 configNote 里。
+      canEditConfig: writable,
+      configNote: writable
+        ? '这一页就是配置本体：改动写回 profile 里本插件那一行，存完就地生效；带「重新加载」标记的两项会让插件重启一次。宿主「设置 → 插件 → 公众号草稿推送 → 配置」是同一份数据。'
+        : '这个宿主没给面板写配置的通道（configEditor 服务或本插件的 row 拿不到），下面只读；请去 DSH 设置 → 插件 → 公众号草稿推送 → 配置 改。',
       files: {
         accountsFile: store.accountsFile, skinsFile: store.skinsFile,
         rendersFile: store.rendersFile, ledgerFile: store.ledgerFile, outDir: store.outDir,
@@ -197,6 +216,35 @@ export function createApiRoutes({ api, store, desk, config, log, getOrigin }) {
       const body = await readJsonBody(req)
       const result = await api.call(body.tool, body.args ?? {})
       return sendJson(res, 200, { ok: true, tool: String(body.tool ?? ''), result })
+    }
+
+    // 全局参数：面板上改完只走这一条，最后落到宿主的 configEditor（配置只有一个写入口）。
+    // 校验在写之前整体做完：任一项不合法就一条都不写，错误里点名是哪一项、该填多少。
+    if (method === 'POST' && route === '/config') {
+      if (typeof saveConfig !== 'function') {
+        return sendJson(res, 409, {
+          ok: false, code: 'config_read_only',
+          error: '这个宿主没提供写配置的通道（configEditor），面板只能读',
+          hint: '请去 DSH 设置 → 插件 → 公众号草稿推送 → 配置 里改',
+        })
+      }
+      const body = await readJsonBody(req)
+      const checked = validateConfigPatch(body.patch !== undefined ? body.patch : body, {
+        current: settings(),
+        accounts: Object.keys(store.readAccounts()),
+        skins: listSkins(store.readSkins()).map(row => row.key),
+      })
+      if (checked.changes.length === 0) {
+        return sendJson(res, 200, { ok: true, changed: 0, message: '没有要保存的改动', ...snapshot() })
+      }
+      await saveConfig(checked.values, checked.resets)
+      const detail = checked.changes.map(row => `${row.label}=${row.reset === true ? '默认' : row.value}`).join('，')
+      log?.(`gzh: 全局参数已保存：${detail}`)
+      return sendJson(res, 200, {
+        ok: true, changed: checked.changes.length, saved: detail,
+        // 目录那两项改了要重启插件才换目录：客户端拿它决定要不要重新领一次令牌并提示用户。
+        restartNeeded: checked.restart, ...snapshot(),
+      })
     }
 
     return sendJson(res, 404, { ok: false, code: 'not_found', error: `未知路由 ${method} ${route}`, actions: api.names() })

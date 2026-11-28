@@ -427,7 +427,121 @@ window.__ModuleLoader__.load({
           h('button', { className: 'gzh-btn', onClick: onClose }, '关闭')))
     }
 
-    function Settings({ snapshot, onNotify, onError, busy, setBusy, onClose }) {
+    /**
+     * 全局参数编辑表单。
+     * 字段、类型、范围、默认值、说明全部来自 `snapshot.configFields`（和宿主那份 schema 同一张表），
+     * 前端一个数字都不写：页面上说「可填 1~20」而宿主拒收这种事，就是这么产生的。
+     * 只提交改过的键；值填 `null` = 恢复默认（后端把这个键从配置里删掉，退回内置默认）。
+     */
+    function GlobalForm({ snapshot, onNotify, onError, busy, setBusy, reload }) {
+      const fields = snapshot.configFields ?? []
+      const accounts = (snapshot.accounts ?? []).map(row => row.key)
+      const skins = snapshot.skins ?? []
+      const writable = snapshot.canEditConfig === true
+      // draft 只装改过的键；null = 这一项要恢复默认
+      const [draft, setDraft] = React.useState({})
+
+      const dirty = Object.keys(draft)
+      const valueOf = row => (row.key in draft ? draft[row.key] : row.value ?? row.default ?? '')
+      const boolish = value => value === true || value === 'true' || value === 1 || value === '1'
+      const editField = (key, value) => setDraft(current => ({ ...current, [key]: value }))
+      const labelOf = key => fields.find(row => row.key === key)?.label ?? key
+      const display = row => {
+        const value = valueOf(row)
+        if (row.type === 'boolean') return boolish(value) ? '开' : '关'
+        if (String(value ?? '') === '') return `（默认 ${String(row.default)}）`
+        return String(value)
+      }
+
+      async function save() {
+        setBusy('保存全局参数')
+        try {
+          const payload = await api('/config', { patch: draft })
+          setDraft({})
+          onNotify(`${payload.saved ?? '已保存'}`)
+          // 重新领一次快照：volatile 字段就地生效，但目录类改动会让插件重启（令牌也会换）。
+          await reload()
+        } catch (cause) {
+          onError('保存全局参数', cause)
+        } finally {
+          setBusy('')
+        }
+      }
+
+      const widget = row => {
+        const value = valueOf(row)
+        if (row.type === 'boolean') {
+          return h('label', { className: 'gzh-bar', title: row.hint ?? '' },
+            h('input', { type: 'checkbox', checked: boolish(value), onChange: event => editField(row.key, event.target.checked) }),
+            boolish(value) ? '开' : '关')
+        }
+        if (row.type === 'account' || row.type === 'skin') {
+          const options = row.type === 'account'
+            ? accounts.map(key => ({ value: key, label: key }))
+            : skins.map(item => ({ value: item.key, label: `${item.label ?? item.key}（${item.key}）` }))
+          return h('select', { className: 'gzh-input', value: String(value ?? ''), onChange: event => editField(row.key, event.target.value) },
+            h('option', { value: '' }, row.type === 'account' ? '（不设：调用时必须指定账号）' : `（留空 = ${String(row.default)}）`),
+            ...options.map(item => h('option', { key: item.value, value: item.value }, item.label)))
+        }
+        if (row.type === 'number') {
+          return h('input', {
+            className: 'gzh-input', type: 'number', min: row.min, max: row.max, step: row.step,
+            placeholder: `默认 ${String(row.default)}`, value: String(value ?? ''),
+            title: `可填 ${row.min}~${row.max}`, onChange: event => editField(row.key, event.target.value),
+          })
+        }
+        return h('input', {
+          className: `gzh-input${row.path === true ? ' gzh-mono' : ''}`, value: String(value ?? ''),
+          placeholder: `默认 ${String(row.default)}`, onChange: event => editField(row.key, event.target.value),
+        })
+      }
+
+      const fieldRow = row => h('div', { className: 'gzh-field', key: row.key },
+        h('span', { title: row.description ?? '' }, row.label, row.restart === true ? '（改它插件会重启）' : ''),
+        h('div', { className: 'gzh-bar' },
+          widget(row),
+          row.key in draft && h('button', {
+            className: 'gzh-btn', style: { padding: '0 6px' }, title: `恢复默认：${display({ ...row, value: row.default })}`,
+            onClick: () => editField(row.key, null),
+          }, '默认')))
+
+      // 宿主没给写通道（无头 profile、或拿不到本插件的 row）时不装样子：给一张只读表 + 明确退路。
+      if (writable !== true) {
+        return h('div', { className: 'gzh-card' },
+          h('div', { className: 'gzh-cardhead' }, h('b', {}, '当前生效的全局参数')),
+          h('div', { className: 'gzh-kv' },
+            ...fields.flatMap(row => [
+              h('b', { key: `${row.key}-k`, title: row.hint ?? '' }, row.label),
+              h('div', { key: `${row.key}-v`, className: row.path === true ? 'gzh-mono' : '' }, display(row)),
+            ])))
+      }
+
+      const sources = snapshot.stickerDefaults?.sources ?? {}
+      const stickerNote = `生效值：${snapshot.stickerDefaults?.summary ?? '—'}｜来源：`
+        + (fields.filter(row => row.group === 'sticker')
+          .map(row => `${row.label}=${sources[row.ruleKey] ?? '内置默认'}`).join('、') || '—')
+
+      return h('div', { className: 'gzh-col' },
+        h('div', { className: 'gzh-card' },
+          h('div', { className: 'gzh-cardhead' }, h('b', {}, '运行参数'),
+            h('span', {}, '留空保存 = 恢复默认；改完点右下角保存')),
+          h('div', { className: 'gzh-form' }, ...fields.filter(row => row.group !== 'sticker').map(fieldRow))),
+        h('div', { className: 'gzh-card' },
+          h('div', { className: 'gzh-cardhead' }, h('b', {}, '贴图形式规范（全局档）'),
+            h('span', { title: `微信硬上限：标题 ${snapshot.stickerDefaults?.hard?.title ?? '—'} 字／图 ${snapshot.stickerDefaults?.hard?.images ?? '—'} 张／摘要 ${snapshot.stickerDefaults?.hard?.digest ?? '—'} 字——这一档不在这里配，force 也绕不过` },
+              '账号上的 sticker 块能逐项盖掉这里')),
+          h('div', { className: 'gzh-form' }, ...fields.filter(row => row.group === 'sticker').map(fieldRow)),
+          h('div', { className: 'gzh-note' }, stickerNote)),
+        h('div', { className: 'gzh-bar' },
+          h('button', {
+            className: 'gzh-btn', disabled: busy !== '' || dirty.length === 0, onClick: save,
+          }, busy === '保存全局参数' ? '保存中…' : `保存改动${dirty.length === 0 ? '' : `（${dirty.length}）`}`),
+          h('button', { className: 'gzh-btn', disabled: dirty.length === 0, onClick: () => setDraft({}) }, '放弃改动'),
+          h('span', { className: 'gzh-note' },
+            dirty.length === 0 ? '没有改动' : `待保存：${dirty.map(labelOf).join('、')}`)))
+    }
+
+    function Settings({ snapshot, onNotify, onError, busy, setBusy, onClose, reload }) {
       const [tab, setTab] = React.useState('accounts')
       // null = 在填新建表单，undefined = 没选任何一条。
       // 一个号都没有时直接落在新建表单上：首次配置的人不该先去读一段说明。
@@ -482,7 +596,7 @@ window.__ModuleLoader__.load({
           h('div', { className: 'gzh-tabs', role: 'tablist' },
             tabButton('accounts', `账号（${snapshot.accounts.length}）`),
             tabButton('skins', `排版皮肤（${snapshot.skins.length}）`),
-            tabButton('global', '全局参数（只读）')),
+            tabButton('global', '全局参数')),
 
           tab === 'accounts' && h('div', { className: 'gzh-split' },
             h('div', { className: 'gzh-col' },
@@ -528,37 +642,23 @@ window.__ModuleLoader__.load({
                   onError, busy, setBusy,
                 }))),
 
+          // 全局参数这一档可以直接改了：字段与范围由 snapshot.configFields 给（和宿主 schema 同源），
+          // 写回去走 POST /config → 宿主的 configEditor。宿主没给写通道时 GlobalForm 自己退回只读表。
           tab === 'global' && h('div', { className: 'gzh-col' },
-            h('div', { className: 'gzh-alert gzh-alert--warn' }, snapshot.configNote),
+            snapshot.canEditConfig === true
+              ? h('div', { className: 'gzh-note' }, snapshot.configNote)
+              : h('div', { className: 'gzh-alert gzh-alert--warn' }, snapshot.configNote),
+            h(GlobalForm, { key: 'global-config', snapshot, onNotify, onError, busy, setBusy, reload }),
             h('div', { className: 'gzh-card' },
-              h('div', { className: 'gzh-cardhead' }, h('b', {}, '当前生效的全局参数')),
-              h('div', { className: 'gzh-kv' },
-                h('b', {}, '默认账号'), h('div', {}, snapshot.config.defaultAccount || '（未设，用列表第一个）'),
-                h('b', {}, '默认皮肤'), h('div', {}, snapshot.config.defaultLayout),
-                h('b', {}, '工作台目录'), h('div', { className: 'gzh-mono' }, snapshot.config.mediaDeskDir || '（默认 ~/.dsh/media-desk）'),
-                h('b', {}, '数据目录'), h('div', { className: 'gzh-mono' }, snapshot.config.dataDir),
-                h('b', {}, '自动摘要'), h('div', {}, snapshot.config.autoDigest ? '开' : '关'),
-                h('b', {}, '允许直连'), h('div', {}, snapshot.config.allowDirectApi ? '开（记得加 IP 白名单）' : '关（必须配代理地址）'),
-                h('b', {}, '单图上限'), h('div', {}, `${snapshot.config.maxImageMb}MB`),
-                h('b', {}, '长边上限'), h('div', {}, `${snapshot.config.imageMaxEdge}px`),
-                h('b', {}, '超时'), h('div', {}, `${snapshot.config.timeoutMs}ms`),
-                h('b', {}, '压图引擎'), h('div', {}, snapshot.engine?.ready === true ? `就绪（Pillow ${snapshot.engine.version}）` : `不可用：${snapshot.engine?.error ?? '未探测'}`))),
-            // 贴图的形式规范：这四个数是「推送会被拦」的那四道闸，只读页必须看得见生效值与来源，
-            // 否则用户只能靠面板上那句提示去猜是哪一层配的。
-            h('div', { className: 'gzh-card' },
-              h('div', { className: 'gzh-cardhead' }, h('b', {}, '贴图形式规范（生效值）'),
-                h('span', { title: `微信硬上限：标题 ${snapshot.stickerDefaults?.hard?.title ?? '—'} 字／图 ${snapshot.stickerDefaults?.hard?.images ?? '—'} 张／摘要 ${snapshot.stickerDefaults?.hard?.digest ?? '—'} 字——这一档不在这里配，force 也绕不过` },
-                  snapshot.stickerDefaults?.summary ?? '')),
-              h('div', { className: 'gzh-kv' },
-                ...(snapshot.stickerDefaults?.fields ?? []).map(row => h('div', { key: row.key },
-                  h('b', { title: row.hint }, row.label),
-                  h('div', {}, `${row.value ?? '—'}（可填 ${row.min}~${row.max}｜来源 ${snapshot.stickerDefaults?.sources?.[row.key] ?? '内置默认'}`))),
-                h('b', {}, '怎么改'), h('div', {}, '全局档：DSH 设置 → 插件 → 公众号草稿推送 → 配置；单号档：左边「账号」里那四条。生效顺序：本次调用参数 > 账号 > 全局 > 内置默认。'))),
+              h('div', { className: 'gzh-cardhead' }, h('b', {}, '压图引擎')),
+              h('div', { className: 'gzh-note' }, snapshot.engine?.ready === true
+                ? `就绪（Pillow ${snapshot.engine.version}）`
+                : `不可用：${snapshot.engine?.error ?? '未探测'}——配图会按原文件上传，超上限就被微信拒`)),
             h('div', { className: 'gzh-card' },
               h('div', { className: 'gzh-cardhead' }, h('b', {}, '文件位置')),
               h('div', { className: 'gzh-kv' },
                 ...Object.entries(snapshot.files ?? {}).map(([name, path]) => h('div', { key: name, className: 'gzh-mono', style: { gridColumn: '1/-1' } }, `${name}：${path}`))),
-              h('div', { className: 'gzh-note' }, '改这些参数：DSH 设置 → 插件 → 公众号草稿推送 → 配置。这里只读，配置只留一个入口。')))))
+              h('div', { className: 'gzh-note' }, '生效顺序：贴图规则 = 本次调用参数 > 账号 > 这一页 > 内置默认；皮肤 = 账号选的 > 这一页的默认皮肤。上面这些文件都在「数据目录」下面，换目录等于换一整套台账，所以改它插件要重启一次。')))))
     }
 
     /* ---------------- 主面板 ---------------- */
@@ -567,6 +667,7 @@ window.__ModuleLoader__.load({
       const [snapshot, setSnapshot] = React.useState({
         enabled: true, config: {}, configNote: '', files: {}, engine: null,
         accounts: [], skins: [], articles: [], mediaDesk: {}, pushes: [], renders: [],
+        configFields: [], canEditConfig: false,
       })
       const [account, setAccount] = React.useState('')
       const [itemId, setItemId] = React.useState('')
@@ -799,7 +900,7 @@ window.__ModuleLoader__.load({
 
       // 面板自己说「现在该点哪个」，那些「先…再…」的说明书就不用常驻在版面上。
       function nextStep() {
-        if (snapshot.enabled === false) return '插件已停用：到 DSH 设置里启用'
+        if (snapshot.enabled === false) return '插件已停用：设置 → 全局参数里打开'
         if (accounts.length === 0) return '到「设置」里新建一个号'
         if (account === '') return '在左上选一个号'
         if (!hasSource) return noDesk ? '把正文粘到左边' : '选一篇文章，或粘贴正文'
@@ -826,7 +927,7 @@ window.__ModuleLoader__.load({
           h('button', { className: 'gzh-btn gzh-btn--mini', disabled: busy !== '', onClick: () => load(true), title: '重读账号、皮肤、工作台和台账' }, '刷新'),
           h('button', { className: 'gzh-btn gzh-btn--mini', disabled: busy !== '', onClick: () => setSettingsOpen(true), title: '账号 / 皮肤 / 全局参数（密钥只在这里填）' }, '设置')),
 
-        snapshot.enabled === false && hintBar('err', 'off', '插件已停用，动作都会被拒：DSH 设置 → 插件 → 公众号草稿推送 里启用。'),
+        snapshot.enabled === false && hintBar('err', 'off', '插件已停用，动作都会被拒：设置 → 全局参数 → 启用本插件（宿主「设置 → 插件 → 公众号草稿推送」是同一个开关）。'),
 
         accounts.length === 0 && snapshot.enabled !== false && hintBar('warn', 'noaccount', '还没有账号：设置 → 新建账号，填 key、显示名、appid、appsecret。'),
 
@@ -1181,6 +1282,9 @@ window.__ModuleLoader__.load({
 
         settingsOpen === true && h(Settings, {
           snapshot, busy, setBusy,
+          // 存完全局参数要重新领一次快照：走 bootstrap 而不是 /meta，插件若因目录改动重启了，
+          // 令牌是每次激活换一个新的，只有 /bootstrap 能拿到新的。
+          reload: () => load(false),
           onNotify: text => setAlert({ level: 'ok', text }),
           onError: (kind, cause) => setAlert({ level: 'err', text: `${kind}失败：${cause.message}${cause.hint ? `｜${cause.hint}` : ''}` }),
           onClose: () => { setSettingsOpen(false); load(true) },

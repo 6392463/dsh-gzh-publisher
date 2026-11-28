@@ -17,7 +17,11 @@ import { mask, hintOf, createClient, mimeOf, DIRECT_BASE } from '../src/wechat.j
 import { createMediaDesk } from '../src/media-desk.js'
 import { planImages } from '../src/images.js'
 import { registerTools } from '../src/tools.js'
+import { STICKER_RULE_BY_KEY, DEFAULT_STICKER_RULES } from '../src/sticker.js'
 import { createApiRoutes, ROUTE_PREFIX } from '../src/routes.js'
+import {
+  CONFIG_FIELDS, CONFIG_STICKER_FIELDS, buildConfigSchema, configDefaults, validateConfigPatch,
+} from '../src/config-fields.js'
 
 const sample = [
   '# 这是文章标题',
@@ -470,8 +474,8 @@ function losslessViolations(value, path = 'value', out = []) {
   return out
 }
 
-const toolNames = ['gzh_account_list', 'gzh_account_set', 'gzh_account_remove', 'gzh_skin_list', 'gzh_skin_set', 'gzh_skin_remove',
-  'gzh_config_get', 'gzh_media_desk', 'gzh_layout_preview', 'gzh_render', 'gzh_push_draft', 'gzh_push_sticker', 'gzh_material_audit', 'gzh_draft_verify']
+const toolNames = ['gzh_account_list', 'gzh_account_set', 'gzh_account_remove', 'gzh_skin_list', 'gzh_skin_set', 'gzh_skin_remove', 'gzh_config_get', 'gzh_config_set',
+  'gzh_media_desk', 'gzh_layout_preview', 'gzh_render', 'gzh_push_draft', 'gzh_push_sticker', 'gzh_material_audit', 'gzh_draft_verify']
 const registered = new Map()
 const fakeCtx = {
   logger: { info() {} },
@@ -496,9 +500,10 @@ const settings = () => ({
   autoDigest: true, allowDirectApi: false, maxImageMb: 1, timeoutMs: 60000,
 })
 const api = registerTools(fakeCtx, { config: settings, store: toolStore, desk, log() {} })
-check('14 个工具都通过宿主的 output 注册校验', registered.size === 14 && toolNames.every(name => registered.has(name)), [...registered.keys()].join(','))
+check(`${toolNames.length} 个工具都通过宿主的 output 注册校验`, registered.size === toolNames.length
+  && toolNames.every(name => registered.has(name)), [...registered.keys()].join(','))
 check('registerTools 交出 disposers / names / call 三件套',
-  api.disposers.length === 14 && api.names().length === 14 && typeof api.call === 'function',
+  api.disposers.length === toolNames.length && api.names().length === toolNames.length && typeof api.call === 'function',
   `${api.disposers.length} / ${api.names().length}`)
 check('面板用的 call 与工具走同一份实现', (await api.call('gzh_account_list', {})).ok === true)
 let unknownAction = ''
@@ -1476,6 +1481,87 @@ try {
   }
 }
 
+/* ---------------- 全局参数字段表（宿主 schema 与面板共用一张表） ---------------- */
+const schemaNodes = {}
+const chain = name => {
+  const node = { name, calls: [] }
+  for (const method of ['default', 'description', 'step', 'min', 'max', 'volatile']) {
+    node[method] = value => { node.calls.push([method, value]); return node }
+  }
+  return node
+}
+const builtSchema = buildConfigSchema({
+  boolean: () => chain('boolean'), number: () => chain('number'), string: () => chain('string'),
+  object: fields => {
+    for (const [key, node] of Object.entries(fields)) schemaNodes[key] = node
+    return { type: 'object', fields }
+  },
+})
+const hasCall = (key, method, value) => schemaNodes[key].calls.some(([name, arg]) => name === method
+  && (value === undefined || arg === value))
+check('宿主 schema 由字段表拼出来：一个字段不漏、也不多', Object.keys(builtSchema.fields).length === CONFIG_FIELDS.length
+  && CONFIG_FIELDS.every(row => builtSchema.fields[row.key] !== undefined), `${Object.keys(builtSchema.fields).length} 项`)
+check('每个数字项的范围与说明都进了宿主 schema', CONFIG_FIELDS.filter(row => row.type === 'number').length >= 6
+  && CONFIG_FIELDS.filter(row => row.type === 'number').every(row => hasCall(row.key, 'min', row.min)
+    && hasCall(row.key, 'max', row.max) && hasCall(row.key, 'default', row.default)))
+// volatile 的边界是有意划的：普通字段就地生效；dataDir/mediaDeskDir 故意不 volatile，
+// 好让宿主存完重启本插件——不然「配置里变了、目录没换」这种半生效状态最难查。
+check('只有目录那两项不声明 volatile', CONFIG_FIELDS.filter(row => hasCall(row.key, 'volatile')).map(row => row.key).join()
+  === CONFIG_FIELDS.filter(row => row.restart !== true).map(row => row.key).join()
+  && hasCall('dataDir', 'volatile') === false && hasCall('mediaDeskDir', 'volatile') === false
+  && hasCall('stickerMinImages', 'volatile') === true,
+  CONFIG_FIELDS.filter(row => row.restart === true).map(row => row.key).join())
+check('贴图四项的范围与默认值来自 sticker.js，字段表里没有第二套数', CONFIG_STICKER_FIELDS.length === 4
+  && CONFIG_STICKER_FIELDS.every(row => STICKER_RULE_BY_KEY[row.ruleKey] !== undefined
+    && row.min === STICKER_RULE_BY_KEY[row.ruleKey].min && row.max === STICKER_RULE_BY_KEY[row.ruleKey].max
+    && row.default === DEFAULT_STICKER_RULES[row.ruleKey]))
+check('configDefaults() 与 schema 的 default 同源', CONFIG_FIELDS.every(row => configDefaults()[row.key] === row.default))
+check('改动校验：patch 不是对象时先说清该怎么传', (() => {
+  const grab = patch => { try { validateConfigPatch(patch); return '' } catch (cause) { return cause.message } }
+  return grab([1, 2]).includes('改动要传对象') && grab(null).includes('改动要传对象') && grab('3').includes('改动要传对象')
+})())
+check('改动校验：不认得的键拒绝并说清能改哪些', (() => {
+  try { validateConfigPatch({ nope: 1 }); return false } catch (cause) {
+    return cause.message.includes('不认得的全局参数「nope」') && cause.message.includes('stickerMinImages')
+  }
+})())
+check('改动校验：贴图只改一半时拿当前上限合起来看', (() => {
+  try { validateConfigPatch({ stickerMinImages: 12 }, { current: { stickerMaxImages: 4 } }); return false } catch (cause) {
+    return cause.message.includes('minImages=12 大于 maxImages=4')
+  }
+})())
+check('改动校验：越界与假数字都被拒，消息里带着范围', (() => {
+  const grab = patch => { try { validateConfigPatch(patch); return '' } catch (cause) { return cause.message } }
+  return grab({ stickerTitleMax: 99 }).includes('要填 1~32') && grab({ imageMaxEdge: 'abc' }).includes('要的是数字')
+    && grab({ stickerMinImages: 3.5 }).includes('要的是整数') && grab({ timeoutMs: 100 }).includes('5000~180000')
+})())
+check('改动校验：留空与 null 都算恢复默认（进 resets 不进 values）', (() => {
+  const r = validateConfigPatch({ stickerMinImages: null, pythonPath: '  ', maxImageMb: 2 },
+    { current: { stickerMinImages: 6, pythonPath: 'C:\\py\\python.exe', maxImageMb: 1 } })
+  return r.resets.join() === 'stickerMinImages,pythonPath' && Object.keys(r.values).join() === 'maxImageMb'
+    && r.restart === false && r.changes.some(row => row.reset === true)
+})())
+check('改动校验：值没变就不算改动（不制造一次白重启）；profile 里本来没有的键也不删', validateConfigPatch({ maxImageMb: '1' }, { current: { maxImageMb: 1 } }).changes.length === 0
+  && validateConfigPatch({ dataDir: null }, { current: {} }).changes.length === 0
+  && validateConfigPatch({ defaultLayout: 'teal' }, { current: { defaultLayout: 'account-a' } }).changes.length === 0)
+check('改动校验：路径里有换行或长得像粘错的整段日志都拒', (() => {
+  const grab = patch => { try { validateConfigPatch(patch); return '' } catch (cause) { return cause.message } }
+  return grab({ dataDir: 'C:\\a\nb' }).includes('不能换行') && grab({ dataDir: 'x'.repeat(450) }).includes('像是粘错了')
+})())
+check('改动校验：默认账号 / 默认皮肤的存在性顺手核对', (() => {
+  const grab = (patch, options) => { try { validateConfigPatch(patch, options); return '' } catch (cause) { return cause.message } }
+  return grab({ defaultAccount: 'ghost' }, { accounts: ['route-test'] }).includes('账号「ghost」')
+    && grab({ defaultLayout: 'nope' }, { skins: ['teal'] }).includes('皮肤「nope」')
+    && validateConfigPatch({ defaultAccount: 'route-test' }, { accounts: ['route-test'] }).values.defaultAccount === 'route-test'
+})())
+check('改动校验：布尔认 开/关/1/0/on，其它拒绝', (() => {
+  const ok = validateConfigPatch({ allowDirectApi: '开', autoDigest: 0 })
+  const grab = patch => { try { validateConfigPatch(patch); return '' } catch (cause) { return cause.message } }
+  return ok.values.allowDirectApi === true && ok.values.autoDigest === false && grab({ enabled: 'maybe' }).includes('只接受 开/关')
+})())
+check('改目录那一项会标出来要让插件重启', validateConfigPatch({ dataDir: '/tmp/x' }).restart === true
+  && validateConfigPatch({ timeoutMs: 30000 }).restart === false)
+
 /* ---------------- 面板路由（令牌 / 同源 / 路径 三把锁） ---------------- */
 const routeDir = mkdtempSync(join(tmpdir(), 'gzh-routes-'))
 const routeStore = createStore({ dir: routeDir })
@@ -1543,6 +1629,20 @@ check('/meta 刷新快照但不带令牌', meta.statusCode === 200 && meta.json(
   && meta.json().ok === true && Array.isArray(meta.json().accounts) && meta.json().accounts.length === 1)
 const metaNoToken = await hit({ url: `${ROUTE_PREFIX}/meta` })
 check('/meta 也要令牌（不让外页探到账号列表）', metaNoToken.statusCode === 401)
+check('/bootstrap 把可编辑字段连同当前值与范围一起下发', await (async () => {
+  const rows = boot.json().configFields
+  const edge = rows.find(row => row.key === 'imageMaxEdge')
+  const minImages = rows.find(row => row.key === 'stickerMinImages')
+  return rows.length === CONFIG_FIELDS.length && rows.every(row => 'value' in row && typeof row.label === 'string')
+    && edge.min === 320 && edge.max === 4096 && edge.value === 1440
+    && minImages.group === 'sticker' && minImages.ruleKey === 'minImages' && minImages.restart === false
+    && rows.filter(row => row.restart === true).map(row => row.key).join() === 'mediaDeskDir,dataDir'
+})(), JSON.stringify(boot.json().configFields ?? null).slice(0, 160))
+check('字段表与快照一一对应（面板不自己编数字，标签也只有一份）', CONFIG_FIELDS.length >= 16
+  && CONFIG_FIELDS.every(row => {
+    const item = boot.json().configFields.find(entry => entry.key === row.key)
+    return item !== undefined && item.label === row.label && item.description === row.description
+  }))
 check('皮肤快照带整套配色（设置里的皮肤表单要能读到当前值）',
   boot.json().skins.every(row => Object.keys(row.colors ?? {}).length === 7
     && Object.values(row.colors).every(color => color.startsWith('#')))
@@ -1596,6 +1696,136 @@ const boom = await hit({
 })
 check('工具报错也回结构化 400（含 hint 字段）', boom.statusCode === 400 && boom.json().code === 'failed'
   && typeof boom.json().hint === 'string' && boom.json().error !== '', boom.json().error)
+/* 全局参数在面板上写：写只走宿主给的那一个口子，写之前先按字段表校验 */
+const savedPatches = []
+const writableRoutes = createApiRoutes({
+  api: routeApi, store: routeStore, desk,
+  config: () => routeSettings,
+  log() {}, getOrigin: () => 'http://127.0.0.1:64884',
+  configWritable: () => true,
+  saveConfig: async (values, resets) => {
+    savedPatches.push({ values, resets })
+    for (const key of resets ?? []) delete routeSettings[key]
+    Object.assign(routeSettings, values ?? {})
+  },
+})
+async function hitW(spec) {
+  const res = fakeRes()
+  await writableRoutes.handler(fakeReq(spec), res)
+  return res
+}
+const patchConfig = body => hitW({
+  method: 'POST', url: `${ROUTE_PREFIX}/config`,
+  headers: { 'x-gzh-token': writableRoutes.token, origin: 'http://127.0.0.1:64884' },
+  body: JSON.stringify(body),
+})
+const wBoot = await hitW({ url: `${ROUTE_PREFIX}/bootstrap`, headers: { origin: 'http://127.0.0.1:64884' } })
+check('宿主给了写通道 → 面板标成可写，并说清带重启标记的那两项', wBoot.statusCode === 200
+  && wBoot.json().canEditConfig === true && wBoot.json().configNote.includes('这一页就是配置本体')
+  && wBoot.json().configNote.includes('重启'), wBoot.json().configNote)
+check('宿主没给写通道 → 面板自己说只读并指回去路（不装个假保存键）', boot.json().canEditConfig === false
+  && boot.json().configNote.includes('DSH 设置 → 插件'), boot.json().configNote)
+const roPost = await hit({
+  method: 'POST', url: `${ROUTE_PREFIX}/config`,
+  headers: { 'x-gzh-token': routes.token, origin: 'http://127.0.0.1:64884' },
+  body: JSON.stringify({ patch: { stickerMinImages: 2 } }),
+})
+check('没有写通道时 POST /config 挡在联网之前（409 + 指路）', roPost.statusCode === 409
+  && roPost.json().code === 'config_read_only' && roPost.json().hint.includes('DSH 设置'), JSON.stringify(roPost.json()))
+const patchNoToken = await hit({ method: 'POST', url: `${ROUTE_PREFIX}/config`, headers: { origin: 'http://127.0.0.1:64884' }, body: '{}' })
+check('/config 缺令牌 401（写配置的门槛和读一样）', patchNoToken.statusCode === 401, JSON.stringify(patchNoToken.json()))
+const patchCross = await hitW({
+  method: 'POST', url: `${ROUTE_PREFIX}/config`,
+  headers: { 'x-gzh-token': writableRoutes.token, origin: 'http://evil.example' },
+  body: '{"patch":{"stickerMinImages":2}}',
+})
+check('跨域改配置一样拦在写之前', patchCross.statusCode === 403 && patchCross.json().code === 'cross_origin'
+  && savedPatches.length === 0, JSON.stringify(patchCross.json()))
+const first = await patchConfig({ patch: { stickerMinImages: 3 } })
+check('保存贴图下限：写通道收到的是 normalize 过的值，快照立刻跟着变', first.statusCode === 200
+  && first.json().saved.includes('贴图最少几张=3') && first.json().restartNeeded === false
+  && savedPatches.length === 1 && savedPatches[0].values.stickerMinImages === 3
+  && routeSettings.stickerMinImages === 3 && first.json().configFields.find(row => row.key === 'stickerMinImages').value === 3,
+  JSON.stringify(first.json().saved ?? first.json().error))
+check('改了全局档，账号那行的来源就变成「全局配置」（四层优先级看得见）', first.json().accounts[0].sticker.sources.minImages === '全局配置'
+  && first.json().accounts[0].sticker.summary.startsWith('3~'), JSON.stringify(first.json().accounts[0].sticker))
+const noChange = await patchConfig({ patch: { stickerMinImages: 3 } })
+check('值没变就不写 profile（不制造一次无意义的插件重启）', noChange.statusCode === 200 && noChange.json().changed === 0
+  && savedPatches.length === 1 && noChange.json().message.includes('没有要保存的改动'), JSON.stringify(noChange.json()))
+const badKey = await patchConfig({ patch: { stickerTilt: 1 } })
+check('拼错键名被拒（不会往 profile 里塞一个没人读的死字段）', badKey.statusCode === 400
+  && badKey.json().error.includes('不认得的全局参数「stickerTilt」'), badKey.json().error)
+const badRange = await patchConfig({ patch: { stickerTitleMax: 99 } })
+check('超范围被拒并说清能填多少（32 是微信硬上限，配不进去）', badRange.statusCode === 400
+  && badRange.json().error.includes('要填 1~32') && savedPatches.length === 1, badRange.json().error)
+const badPair = await patchConfig({ patch: { stickerMinImages: 12, stickerMaxImages: 4 } })
+check('图数下限 > 上限整体拒绝，一条都不写', badPair.statusCode === 400
+  && badPair.json().error.includes('minImages=12 大于 maxImages=4') && routeSettings.stickerMinImages === 3
+  && savedPatches.length === 1, badPair.json().error)
+const cleared = await patchConfig({ patch: { stickerMinImages: null } })
+check('清空 = 恢复默认（resets 走 delete，profile 里不残留空串）', cleared.statusCode === 200
+  && savedPatches.length === 2 && savedPatches[1].resets.includes('stickerMinImages')
+  && !('stickerMinImages' in routeSettings) && cleared.json().saved.includes('贴图最少几张=默认'), JSON.stringify(savedPatches[1]))
+const sameDir = await patchConfig({ patch: { dataDir: routeDir } })
+check('把数据目录改回它自己不算改动：不写 profile，也就不让插件白重启一次', sameDir.statusCode === 200
+  && sameDir.json().changed === 0 && savedPatches.length === 2, JSON.stringify(sameDir.json().message ?? sameDir.json()))
+const restarted = await patchConfig({ patch: { dataDir: join(routeDir, 'newplace') } })
+check('改数据目录会告诉面板「插件要重新加载」', restarted.statusCode === 200 && restarted.json().restartNeeded === true
+  && savedPatches.length === 3, JSON.stringify(restarted.json().saved ?? restarted.json().error))
+const badPatch = await patchConfig('[1,2]')
+check('请求体不是 JSON 对象时挡在校验之前', badPatch.statusCode === 400 && badPatch.json().error.includes('JSON 对象'), badPatch.json().error)
+const hostRefused = createApiRoutes({
+  api: routeApi, store: routeStore, desk, config: () => routeSettings, log() {},
+  getOrigin: () => 'http://127.0.0.1:64884', configWritable: () => true,
+  saveConfig: async () => { throw new Error('profile 校验没过：enabled 只能是布尔值') },
+})
+const refusedRes = fakeRes()
+await hostRefused.handler(fakeReq({
+  method: 'POST', url: `${ROUTE_PREFIX}/config`,
+  headers: { 'x-gzh-token': hostRefused.token, origin: 'http://127.0.0.1:64884' }, body: '{"patch":{"autoDigest":false}}',
+}), refusedRes)
+check('宿主拒绝写入时原文回给人（不吞错误、不假装成功）', refusedRes.statusCode === 400
+  && refusedRes.json().error.includes('profile 校验没过'), JSON.stringify(refusedRes.json()))
+const notWritable = createApiRoutes({
+  api: routeApi, store: routeStore, desk, config: () => routeSettings, log() {},
+  getOrigin: () => 'http://127.0.0.1:64884', saveConfig: async () => {}, configWritable: () => false,
+})
+const notWBoot = fakeRes()
+await notWritable.handler(fakeReq({ url: `${ROUTE_PREFIX}/bootstrap`, headers: { origin: 'http://127.0.0.1:64884' } }), notWBoot)
+check('configWritable 说没有 row 时也不装可写', notWBoot.json().canEditConfig === false, notWBoot.json().configNote)
+// 工具侧写入口：和面板共用 validateConfigPatch 与同一个 saveConfig，谁改都不该出现两套规则。
+const toolWrites = []
+const configApi = registerTools(fakeCtx, {
+  config: () => routeSettings, store: routeStore, desk, log() {},
+  saveConfig: async (values, resets) => {
+    toolWrites.push({ values, resets })
+    Object.assign(routeSettings, values ?? {})
+    for (const key of resets ?? []) delete routeSettings[key]
+  },
+  configWritable: () => true,
+})
+const gotConfig = await configApi.call('gzh_config_get', {})
+check('gzh_config_get 说清能不能改、能在哪改', gotConfig.ok === true && gotConfig.canEdit === true
+  && Object.keys(gotConfig.config).length === CONFIG_FIELDS.length && gotConfig.editableAt.includes('面板'))
+const toolSet = await configApi.call('gzh_config_set', { patch: { stickerMaxImages: 9, autoDigest: false } })
+check('gzh_config_set 写的是同一份配置：同一套校验、同一个写出口',
+  toolSet.ok === true && toolSet.saved.includes('贴图最多几张=9') && toolSet.saved.includes('自动摘要=关')
+  && toolWrites.length === 1 && toolWrites[0].values.stickerMaxImages === 9 && toolWrites[0].values.autoDigest === false
+  && routeSettings.stickerMaxImages === 9 && routeSettings.autoDigest === false, JSON.stringify(toolSet))
+const toolSetAgain = await configApi.call('gzh_config_set', { patch: { stickerMaxImages: 9 } })
+check('工具侧也不制造空写：值没变就 changed 0，一次都不写盘', toolSetAgain.changed === 0 && toolWrites.length === 1)
+let toolSetError = ''
+try { await configApi.call('gzh_config_set', { patch: { stickerMinImages: 12, stickerMaxImages: 9 } }) }
+catch (cause) { toolSetError = cause.message }
+check('工具侧的报错和面板一个字不差（同一个校验器）', toolSetError.includes('minImages=12 大于 maxImages=9'), toolSetError)
+const bareApi = registerTools({ logger: { info() {} }, tools: fakeCtx.tools },
+  { config: () => routeSettings, store: routeStore, desk, log() {} })
+let bareError = ''
+try { await bareApi.call('gzh_config_set', { patch: { stickerMaxImages: 6 } }) } catch (cause) { bareError = cause.message }
+check('没有 configEditor 的宿主里 gzh_config_set 说清退路（不假装写成功）',
+  bareError.includes('configEditor') && bareError.includes('gzh_account_set') && routeSettings.stickerMaxImages === 9, bareError)
+for (const dispose of configApi.disposers) dispose()
+for (const dispose of bareApi.disposers) dispose()
 // 停用开关：面板要能看见（显示红条），工具要被拦——两者用同一个 cfg()
 routeSettings.enabled = false
 const offSnapshot = await hit({ url: `${ROUTE_PREFIX}/meta`, headers: { 'x-gzh-token': routes.token } })
@@ -1739,7 +1969,7 @@ check('列表行和页签都能用键盘走（Tab + Enter）', (clientSource.mat
   && (clientSource.match(/event.key === 'Enter'/g) ?? []).length >= 3 && clientSource.includes("role: 'tab'"))
 check('弹窗空状态只说下一步，不把字段清单再抄一遍', clientSource.includes('选一套照抄着改')
   && clientSource.includes('主色、卡片底色、卡片描边') === false
-  && clientSource.includes('新建只要 4 项') && clientSource.includes('这里只读，配置只留一个入口'))
+  && clientSource.includes('新建只要 4 项') && clientSource.includes('换目录等于换一整套台账'))
 // 成功横幅的契约：只说「成了 + 几个数」，多行长结论一律不许回来（详情在右栏「本次渲染」和台账里）。
 // 上限随 kind 数量走：3 个（渲染/推送/回读）→ 5 个（加贴图选图、推贴图）1600→2400 → 6 个（加素材体检）→3000。
 // 「一句话」这个契约本身由下面两条盯着——不许 join('\n')、每个 kind 只 return 一行模板。
@@ -1791,9 +2021,10 @@ check('面板能查素材名额，并且说清「清格子」不在插件里做'
 check('贴图规则能在设置→账号里改：留空 = 不改动，不把生效值固化成账号覆盖',
   clientSource.includes('贴图规则（这个号自己的口径）') && clientSource.includes('ruleFields')
   && clientSource.includes('account?.sticker?.configured ?? {}') && clientSource.includes('args.sticker = null'))
-check('全局参数页看得见贴图规范的生效值、可填范围与来源',
-  clientSource.includes('贴图形式规范（生效值）') && clientSource.includes('snapshot.stickerDefaults')
-  && clientSource.includes('本次调用参数 > 账号 > 全局 > 内置默认'))
+check('全局参数页看得见贴图规范的生效值、来源，并把微信硬上限单列一档',
+  clientSource.includes('贴图形式规范（全局档）') && clientSource.includes('snapshot.stickerDefaults?.summary')
+  && clientSource.includes('sources[row.ruleKey]') && clientSource.includes('snapshot.stickerDefaults?.hard?.title')
+  && clientSource.includes('本次调用参数 > 账号 > 这一页 > 内置默认'))
 check('素材体检有自己的横幅分支（不再落到万能的「已完成：」）',
   describeBody.includes("kind === '素材体检'") && describeBody.includes('素材名额'))
 check('贴图入口不认任何绕过排版台账的后门参数', !/gzh_push_sticker[\s\S]{0,400}?allowRawHtml/.test(clientSource))
@@ -1816,8 +2047,15 @@ check('设置能打开：账号 / 皮肤 / 全局参数三块', settingsErrors.l
   && settingsJson.includes('全局参数'), settingsErrors.length > 0 ? settingsErrors[0].message : `${settingsJson.length}B`)
 check('设置里的密钥是只写不回显（password 域 + 写一次提示）', settingsJson.includes('password')
   && settingsJson.includes('AppSecret') && clientSource.includes('写一次，只回显尾 4 位'))
-check('设置里有「全局参数」页签（默认停在账号页）', settingsJson.includes('全局参数（只读）') && settingsJson.includes('当前生效的全局参数') === false)
-check('全局参数在设置里只读并指回宿主配置页', clientSource.includes('当前生效的全局参数') && clientSource.includes('DSH 设置 → 插件'))
+check('设置里有「全局参数」页签（默认停在账号页）', settingsJson.includes('全局参数') && settingsJson.includes('当前生效的全局参数') === false)
+check('全局参数这一页自己就是写入口：改动 POST /config，说明文字与字段都来自后端',
+  clientSource.includes("await api('/config', { patch: draft })")
+  && clientSource.includes('snapshot.canEditConfig === true') && clientSource.includes('snapshot.configNote')
+  && clientSource.includes('snapshot.configFields') && clientSource.includes('reload'))
+const globalReadonly = clientSource.match(/if \(writable !== true\) \{([\s\S]*?)\n      \}/)?.[0] ?? ''
+check('宿主没给写通道时这一页退回只读表（不装个按不动的保存键）', globalReadonly.length > 200
+  && globalReadonly.includes('当前生效的全局参数') && globalReadonly.includes('保存改动') === false
+  && globalReadonly.includes("type: 'number'") === false, `${globalReadonly.length}B`)
 
 for (const cleanup of cleanups) cleanup()
 check('卸载时把样式和插槽都收回去', styleNodes.size === 0)
@@ -1894,6 +2132,64 @@ for (const variant of [
     check('素材名额与重复图摊在选图旁边：推之前就知道净增几格、哪张是repeat',
       variantJson.includes('这批 1 张要新传（1 张这个号已经有了，直接复用）｜按本地台账算，是下界')
       && variantJson.includes('1 张以前发过（最多的一张用过 3 次）') && variantJson.includes('插件不碰删除'))
+  }
+}
+
+/* 全局参数页平时藏在页签后面渲染不到，光看源码等于没测：把页签初值和快照里的字段表一起换掉真跑一遍。
+   两个变体：宿主给了写通道（该出现输入框与保存键）/ 没给（该退回只读表，不出现保存键）。 */
+const globalFieldRow = `{ key: 'imageMaxEdge', label: '长边上限(px)', type: 'number', group: 'run', min: 320, max: 4096, step: 10, default: 1440, value: 1440, description: '压缩时的长边上限', hint: '正文显示宽约 677px' }`
+const globalStickerRow = `{ key: 'stickerMinImages', label: '贴图最少几张', type: 'number', group: 'sticker', ruleKey: 'minImages', min: 1, max: 20, step: 1, default: 6, value: 3, description: '每条贴图最少几张图', hint: '稿子凑不够图不是放宽它的理由' }`
+for (const variant of [
+  { name: '宿主给了写通道', writable: true },
+  { name: '宿主没给写通道', writable: false },
+]) {
+  const patched = clientSource
+    .replace("configFields: [], canEditConfig: false,",
+      `configFields: [${globalFieldRow}, ${globalStickerRow}], canEditConfig: ${variant.writable},`)
+    .replace("const [tab, setTab] = React.useState('accounts')", "const [tab, setTab] = React.useState('global')")
+  const variantStyles = new Map()
+  let variantManifest = null
+  globalThis.window = { __ModuleLoader__: { load(manifest) { variantManifest = manifest } } }
+  globalThis.document = {
+    getElementById: id => variantStyles.get(id) ?? null,
+    createElement: tag => ({ tag, id: '', textContent: '', remove() { variantStyles.delete(this.id) } }),
+    head: { appendChild(node) { variantStyles.set(node.id, node) } },
+  }
+  let variantTree = null
+  let variantError = ''
+  try {
+    new Function(patched)()
+    const variantClient = variantManifest.factory(() => React)
+    const variantMounts = []
+    variantClient.apply({
+      effect(fn) { const off = fn(); if (typeof off === 'function') off(); return () => {} },
+      slots: {
+        inject(slotName, factory) { factory(); return () => {} },
+        register(registration, component) { variantMounts.push({ registration, component }); return () => {} },
+      },
+    })
+    variantTree = variantMounts.find(mount => mount.registration?.name === 'main').component({ openSettings: true })
+  } catch (cause) {
+    variantError = cause.message
+  }
+  const variantJson = variantTree === null ? '' : JSON.stringify(variantTree)
+  check(`全局参数页真的渲染出来了：${variant.name}`, patched !== '' && variantError === ''
+    && variantJson.includes('长边上限(px)') && variantJson.includes('贴图最少几张'),
+  variantError !== '' ? variantError : `${variantJson.length}B`)
+  // 数字范围是服务端给的：DOM 里出现 320/4096/1~20 就证明面板没自己编。
+  check(`字段按服务端的范围渲染，当前值也带上了：${variant.name}`, variant.writable
+    ? variantJson.includes('"min":320') && variantJson.includes('"max":4096')
+      && variantJson.includes('"value":"1440"') && variantJson.includes('可填 1~20') && variantJson.includes('"value":"3"')
+    : variantJson.includes('"children":["1440"]') && variantJson.includes('"children":["3"]'),
+  `${variantJson.length}B`)
+  if (variant.writable) {
+    check('可写时出现数字框与保存键，保存键在没有改动时是禁用的', variantJson.includes('"type":"number"')
+      && variantJson.includes('保存改动') && variantJson.includes('放弃改动') && variantJson.includes('没有改动')
+      && variantJson.includes('贴图形式规范（全局档）') && variantJson.includes('贴图最少几张=内置默认'))
+    check('目录那一项在标签里就说出「会重启」', clientSource.includes('（改它插件会重启）'))
+  } else {
+    check('不可写时不出现保存键，只给一张能读的表', variantJson.includes('保存改动') === false
+      && variantJson.includes('当前生效的全局参数') && variantJson.includes('"type":"number"') === false)
   }
 }
 
