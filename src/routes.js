@@ -255,8 +255,11 @@ export function createApiRoutes({ api, store, desk, config, log, getOrigin, save
       // 每次都现取：webServer 换端口/重启后 Origin 会变，别在注册时定死
       await core(req, res, String(getOrigin?.() ?? ''))
     } catch (cause) {
-      const message = cause instanceof Error ? cause.message : String(cause)
-      sendJson(res, 400, { ok: false, code: 'failed', error: message, hint: String(cause?.hint ?? '') })
+      // 面板只看 conclusion 那一句，下一步放 hint 字段单独一行显示；
+      // cause.message 是拼好的一句（给模型的通道），这里不能直接回它，否则面板又是一整段。
+      const raw = cause instanceof Error ? cause : new Error(String(cause))
+      const message = String(raw.conclusion ?? raw.message)
+      sendJson(res, 400, { ok: false, code: 'failed', gate: String(raw.code ?? ''), error: message, hint: String(raw.hint ?? '') })
       log?.(`gzh: 路由出错 ${req.method} ${req.url} → ${message}`)
     }
   }

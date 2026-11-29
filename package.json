@@ -34,7 +34,7 @@
   ],
   "scripts": {
     "check": "node --check src/host.js && node --check src/layout.js && node --check src/images.js && node --check src/wechat.js && node --check src/media-desk.js && node --check src/store.js && node --check src/sticker.js && node --check src/image.js && node --check src/tools.js && node --check src/routes.js && node --check src/client.js",
-    "test": "node tests/smoke.mjs"
+    "test": "node tests/smoke.mjs && node tests/copy-scan.mjs && node tests/copy-budget.mjs"
   },
   "dsh": {
     "bundle": {

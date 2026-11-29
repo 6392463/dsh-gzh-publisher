@@ -912,7 +912,7 @@ try {
   // 台账之外的路径（allowRawHtml）又没有摘要：报错要直接指向「重新渲染」，而且一个请求都不能发。
   const seenBefore = stub.seen.length
   const noDigest = await callFail('gzh_push_draft', { account: 'nodigest', htmlPath: dgRender.file, title: '摘要兜底', allowRawHtml: true, reason: '自检：台账之外不该有摘要' })
-  check('实在没有摘要时，下一步说的是重新渲染', noDigest.includes('缺少 digest') && noDigest.includes('gzh_render') && stub.seen.length === seenBefore, noDigest)
+  check('实在没有摘要时，下一步说的是重新渲染', noDigest.includes('缺少摘要') && noDigest.includes('gzh_render') && stub.seen.length === seenBefore, noDigest)
 } finally { stub.restore() }
 
 /* 更要紧的一种老记录：工作台来源（markdownFrom=state）的台账里 markdownPath 记的是
@@ -1035,14 +1035,14 @@ try {
     JSON.stringify(planned.plan.images.map(row => `${row.fileName}:${row.isCover}`)))
   // 故意用 22 字：微信收得下（硬上限 32），我们的形式规范不收（20）——这条测的就是「规范比微信严」这件事。
   const longTitle = await callFail('gzh_push_sticker', { ...stickerArgs, title: '贴图'.repeat(11), content: '标题二十二字。', planOnly: true })
-  check('标题超 20 字联网前就拒，并把微信的 32 字硬上限一并说清', longTitle.includes('20 字') && longTitle.includes('32 字') && longTitle.includes('gzh_push_draft') && stub.seen.length === 0, longTitle)
+  check('标题超 20 字联网前就拒，并把微信的 32 字硬上限一并说清', longTitle.includes('20 字') && longTitle.includes('32 字') && longTitle.includes('titleMax') && stub.seen.length === 0, longTitle)
   const fewImages = await callFail('gzh_push_sticker', { account: 'sticker-test', images: [stickA, stickB], title: '贴图体检 图不够', content: '只有两张图。', planOnly: true })
   check('图少于 6 张联网前就拒（微信 1 张就发得出去，所以这是我们自己的形式闸）',
-    fewImages.includes('少于每条贴图要求的 6 张') && fewImages.includes('force') && stub.seen.length === 0, fewImages)
+    fewImages.includes('不足每条 6 张') && fewImages.includes('微信 1 张') && stub.seen.length === 0, fewImages)
   const forcedFew = await api.call('gzh_push_sticker', { account: 'sticker-test', images: [stickA, stickB], title: '贴图体检 图不够但作者坚持', content: '老稿子就两张图。', planOnly: true, force: true, reason: '补图来不及，先按老形式发' })
   check('图数规范能force+reason绕过（微信硬上限永远不能）', forcedFew.plan.images.length === 2 && stub.seen.length === 0, JSON.stringify(forcedFew.plan.images.map(row => row.fileName)))
   const noImg = await callFail('gzh_push_sticker', { account: 'sticker-test', images: [join(stickDir, '不存在.png')] })
-  check('一张可用的图都没有就不推（贴图没图等于空草稿）', noImg.includes('一张能用的图都没有'), noImg)
+  check('一张可用的图都没有就不推（贴图没图等于空草稿）', noImg.includes('没有可用的配图') && noImg.includes('跳过'), noImg)
   const tooMany = await callFail('gzh_push_sticker', { account: 'sticker-test', images: Array.from({ length: 21 }, () => stickA), title: '贴图体检 超限', content: '二十一张图。' })
   check('超过 20 张直接拒，不悄悄截断', tooMany.includes('21') && tooMany.includes('20') && stub.seen.length === 0, tooMany)
   const linked = await callFail('gzh_push_sticker', { ...stickerArgs, title: '贴图体检 链接', content: '详见 https://example.com/a 这篇。' })
@@ -1105,7 +1105,7 @@ try {
 stub = fakeWeChat()
 try {
   const dup = await callFail('gzh_push_sticker', { ...stickerArgs, title: '贴图体检 A', content: '今天说三件事。' })
-  check('同标题同图已经推过就拦（贴图也怕重复草稿）', dup.includes('已经推过一次') && stub.seen.length === 0, dup)
+  check('同标题同图已经推过就拦（贴图也怕重复草稿）', dup.includes('已推过') && dup.includes('force') && stub.seen.length === 0, dup)
 } finally { stub.restore() }
 
 stub = fakeWeChat({ drafts: [stickerDraft('OLD-STICKER', '贴图体检 D')] })
@@ -1160,12 +1160,12 @@ try {
     account: 'sticker-test', images: stickFiles.slice(0, 3), title: '规则体检 默认层', content: '同样的图在默认号上还是不够。', planOnly: true,
   })
   check('同一批图在没配置的号上仍然按内置默认拦，并点名「内置默认」',
-    stillTight.includes('少于每条贴图要求的 6 张') && stillTight.includes('来自内置默认'), stillTight)
+    stillTight.includes('不足每条 6 张') && stillTight.includes('内置默认'), stillTight)
   const callWins = await callFail('gzh_push_sticker', {
     account: 'sticker-relax', images: stickFiles.slice(0, 3), title: '规则体检 调用层', content: '这次自己把线抬回去了。', planOnly: true, minImages: 4,
   })
   check('单次调用参数压过账号配置，且报错说这是你这次自己定的',
-    callWins.includes('少于每条贴图要求的 4 张') && callWins.includes('来自本次调用参数') && callWins.includes('minImages'), callWins)
+    callWins.includes('不足每条 4 张') && callWins.includes('本次调用参数') && callWins.includes('minImages'), callWins)
   const callRelax = await api.call('gzh_push_sticker', {
     account: 'sticker-test', images: stickFiles.slice(0, 2), title: '规则体检 单次放宽', content: '就这一次两张图。', planOnly: true, minImages: 2,
   })
@@ -1180,12 +1180,12 @@ try {
   })
   check('标题档按号放宽：21 字在这个号（titleMax=24）过，在同批图上换个号（默认 20）就被拦',
     relaxTitle.plan.title.length === 21 && relaxTitle.plan.rules.values.titleMax === 24
-    && sameOnDefault.includes('超过贴图规范的 20 字') && sameOnDefault.includes('来自内置默认'),
+    && sameOnDefault.includes('超过规范 20 字') && sameOnDefault.includes('内置默认'),
     JSON.stringify({ title: relaxTitle.plan.title, fail: sameOnDefault.slice(0, 90) }))
   const textGate = await callFail('gzh_push_sticker', {
     account: 'sticker-relax', images: stickFiles.slice(0, 3), title: '规则体检 说明过长', content: `贴图说明${'长'.repeat(1000)}`, planOnly: true,
   })
-  check('说明超长同样点名来源层', textGate.includes('1000 字') && textGate.includes('来自内置默认'), textGate.slice(0, 160))
+  check('说明超长同样点名来源层', textGate.includes('1000 字') && textGate.includes('内置默认'), textGate.slice(0, 160))
 
   // 全局档：另一个 api 只改 config，账号一个字没动。
   toolStore.writeAccount('sticker-global', { name: '贴图全局号', appid: 'wxglobal', appsecret: 'x', proxyUrl: 'http://127.0.0.1:9', proxyToken: 'y' })
@@ -1210,7 +1210,7 @@ try {
       accountBeatsGlobal = `${cause.message} ${cause.hint ?? ''}`
     }
     check('账号配置压过全局配置（全局是兜底不是圣旨）',
-      accountBeatsGlobal.includes('少于每条贴图要求的 3 张') && accountBeatsGlobal.includes('账号 sticker-relax'), accountBeatsGlobal)
+      accountBeatsGlobal.includes('不足每条 3 张') && accountBeatsGlobal.includes('账号 sticker-relax'), accountBeatsGlobal)
   } finally {
     for (const dispose of globalApi.disposers) dispose()
   }
@@ -1275,7 +1275,7 @@ try {
   const emptied = await callFail('gzh_push_sticker', {
     account: 'sticker-test', images: [stickA], title: '封面体检 排空', content: '就一张还排掉了。', planOnly: true, dropImages: ['a.png'], force: true, reason: '测排空',
   })
-  check('排除到一张不剩也拦（贴图没图就是空草稿）', emptied.includes('一张图都不剩'), emptied)
+  check('排除到一张不剩也拦（贴图没图就是空草稿）', emptied.includes('排除后没有配图'), emptied)
 } finally { stub.restore() }
 
 /* 同一张图反复推：只提醒，不拦（老图复用本来就没错，但得让人看见在重复占格）。 */
@@ -1301,8 +1301,8 @@ try {
   const wrote = await callFail('gzh_push_sticker', {
     account: 'sticker-pure', images: [stickA], title: '纯图体检 带说明', content: '这个号不收说明。', planOnly: true,
   })
-  check('textMax=0 的号写了说明会被拒，并把「纯图不写说明」说清楚（不是「超过 0 字」那种怪话）',
-    wrote.includes('纯图不写说明') && wrote.includes('账号 sticker-pure') && wrote.includes('noText'), wrote)
+  check('textMax=0 的号写了说明会被拒，并把「这个号不写说明」说清楚（不是「超过 0 字」那种怪话）',
+    wrote.includes('该号贴图不写说明') && wrote.includes('账号 sticker-pure') && wrote.includes('noText'), wrote)
   const silent = await api.call('gzh_push_sticker', {
     account: 'sticker-pure', images: [stickA], title: '纯图体检 纯图', noText: true, planOnly: true,
   })
@@ -1696,6 +1696,11 @@ const boom = await hit({
 })
 check('工具报错也回结构化 400（含 hint 字段）', boom.statusCode === 400 && boom.json().code === 'failed'
   && typeof boom.json().hint === 'string' && boom.json().error !== '', boom.json().error)
+// 面板读的是 error（只有结论）+ hint（只有下一步）+ gate（哪道闸）。
+// 曾经 error 就是拼好的一长句，面板只能整段糊在横幅上——所以这里钉死「error 里没有｜」。
+check('路由回给面板的 error 只有结论，改法在 hint，闸门有码', boom.json().error.includes('不存在')
+  && !boom.json().error.includes('｜') && boom.json().hint.includes('已有账号') && boom.json().gate === 'account_not_found',
+JSON.stringify(boom.json()))
 /* 全局参数在面板上写：写只走宿主给的那一个口子，写之前先按字段表校验 */
 const savedPatches = []
 const writableRoutes = createApiRoutes({
@@ -1823,7 +1828,7 @@ const bareApi = registerTools({ logger: { info() {} }, tools: fakeCtx.tools },
 let bareError = ''
 try { await bareApi.call('gzh_config_set', { patch: { stickerMaxImages: 6 } }) } catch (cause) { bareError = cause.message }
 check('没有 configEditor 的宿主里 gzh_config_set 说清退路（不假装写成功）',
-  bareError.includes('configEditor') && bareError.includes('gzh_account_set') && routeSettings.stickerMaxImages === 9, bareError)
+  bareError.includes('写全局参数的通道') && bareError.includes('DSH 设置') && bareError.includes('gzh_account_set') && routeSettings.stickerMaxImages === 9, bareError)
 for (const dispose of configApi.disposers) dispose()
 for (const dispose of bareApi.disposers) dispose()
 // 停用开关：面板要能看见（显示红条），工具要被拦——两者用同一个 cfg()
@@ -2056,6 +2061,11 @@ const globalReadonly = clientSource.match(/if \(writable !== true\) \{([\s\S]*?)
 check('宿主没给写通道时这一页退回只读表（不装个按不动的保存键）', globalReadonly.length > 200
   && globalReadonly.includes('当前生效的全局参数') && globalReadonly.includes('保存改动') === false
   && globalReadonly.includes("type: 'number'") === false, `${globalReadonly.length}B`)
+
+check('面板横幅两行式：结论在上、下一步用 .gzh-alert-hint 单独一行',
+  clientSource.includes("className: 'gzh-alert-hint'") && clientSource.includes('String(alert.hint ?? \'\')')
+  && clientSource.includes('.gzh-alert-hint{display:block'), clientSource.includes('gzh-alert-hint') ? 'ok' : 'missing')
+check('横幅不再把 hint 用「｜」拼回结论里（那等于退回一长句）', clientSource.includes('｜${cause.hint}') === false, '')
 
 for (const cleanup of cleanups) cleanup()
 check('卸载时把样式和插槽都收回去', styleNodes.size === 0)

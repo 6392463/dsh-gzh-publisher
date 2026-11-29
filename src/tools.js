@@ -25,10 +25,26 @@ import {
 } from './sticker.js'
 import { CONFIG_FIELDS, validateConfigPatch } from './config-fields.js'
 
-/** 工具错误：带上下一步怎么做。 */
-function fail(message, hint = '') {
+/**
+ * 工具错误。写成两段，各管一件事，别混成一句：
+ *   message —— 一句结论：什么不合规、卡在哪个数、这个数从哪层来；
+ *   hint    —— 下一步，最多两条指路。规矩本身在工具描述与 README 里写着，每条错再抄一遍
+ *              就等于没写（用户原话：太长，不够正规）。要留证据清单的，用「明细：」开头。
+ * 宿主只把 message 递给模型，所以拼成一句带上；面板拿 conclusion / hint 分两行显示（routes 读这两个字段）。
+ */
+function fail(message, hint = '', code = '') {
   const error = new Error(hint === '' ? message : `${message}｜${hint}`)
+  error.name = 'GzhError'
+  error.code = code
+  error.conclusion = message
+  error.hint = hint
   return error
+}
+
+/** 闸门报错的出处后缀：（哪一层定的，微信那档是多少）。只陈述，不评价。 */
+function ruleFrom(source, hard = '') {
+  const from = String(source ?? '') === '' ? '内置默认' : String(source)
+  return `（${hard === '' ? from : `${from}，${hard}`}）`
 }
 
 /**
@@ -379,20 +395,20 @@ export function registerTools(ctx, deps) {
     const accounts = store.readAccounts()
     const wanted = String(key ?? '').trim() || String(cfg().defaultAccount ?? '').trim()
     if (wanted === '') {
-      throw fail('没有指定公众号账号', 'gzh_account_set 建一个并填 appid/appsecret/proxyUrl，或用 defaultAccount 指定默认号；每次调用都显式带 account 最保险（防串号）')
+      throw fail('没有指定公众号账号', 'gzh_account_set 建号，或配 defaultAccount；调用显式带 account 防串号', 'account_missing')
     }
     const account = accounts[wanted]
     if (account === undefined) {
-      throw fail(`账号「${wanted}」不存在`, `已有账号：${Object.keys(accounts).join('、') || '（一个都还没有）'}`)
+      throw fail(`账号「${wanted}」不存在`, `已有账号：${Object.keys(accounts).join('、') || '（一个都还没有）'}`, 'account_not_found')
     }
-    if (account.enabled === false) throw fail(`账号「${wanted}」已停用`, 'gzh_account_set 传 enabled=true 恢复')
+    if (account.enabled === false) throw fail(`账号「${wanted}」已停用`, 'gzh_account_set 传 enabled=true 恢复', 'account_disabled')
     if (String(account.proxyUrl ?? '') === '' && cfg().allowDirectApi !== true) {
-      throw fail(`账号「${wanted}」没配 proxyUrl`, '填 proxyUrl 走代理；确实要直连 api.weixin.qq.com 就打开 allowDirectApi，并确保本机出口 IP 已进公众号后台白名单')
+      throw fail(`账号「${wanted}」没配 proxyUrl`, '填 proxyUrl；要直连就开 allowDirectApi 并把出口 IP 加白名单', 'account_no_proxy')
     }
     const missing = ['appid'].filter(field => String(account[field] ?? '') === '')
     if (needSecret && String(account.appsecret ?? '') === '') missing.push('appsecret')
     if (missing.length > 0) {
-      throw fail(`账号「${wanted}」缺 ${missing.join(' / ')}`, '用 gzh_account_set 补齐；appid/appsecret 在公众号后台「设置与开发 → 基本配置」里')
+      throw fail(`账号「${wanted}」缺 ${missing.join(' / ')}`, 'gzh_account_set 补齐（后台 设置与开发 → 基本配置）', 'account_incomplete')
     }
     return { key: wanted, ...account }
   }
@@ -406,7 +422,7 @@ export function registerTools(ctx, deps) {
   const handlers = new Map()
   const register = tool => {
     const guarded = async args => {
-      if (cfg().enabled !== true) throw fail('本插件在设置里已停用（enabled=false）', '在「公众号草稿推送」设置里打开 enabled 再调用')
+      if (cfg().enabled !== true) throw fail('本插件在设置里已停用（enabled=false）', '在「公众号草稿推送」设置里打开 enabled 再调用', 'plugin_disabled')
       return tool.execute(args)
     }
     handlers.set(tool.name, guarded)
@@ -627,8 +643,8 @@ export function registerTools(ctx, deps) {
     },
     async execute({ patch }) {
       if (typeof saveConfig !== 'function') {
-        throw fail('这个宿主没给写全局参数的通道（configEditor 服务）',
-          '到 DSH 设置 → 插件 → 公众号草稿推送 → 配置 里改；只是想要某个号少几张图的话，gzh_account_set 的 sticker 块就够了')
+        throw fail('这个宿主没有写全局参数的通道',
+          '到 DSH 设置 → 插件 → 公众号草稿推送 改；只调某个号用 gzh_account_set 的 sticker', 'config_channel_missing')
       }
       const checked = validateConfigPatch(patch, {
         current: cfg(),
@@ -685,7 +701,7 @@ export function registerTools(ctx, deps) {
             : '工作台目录里还有一份导出的 .md：两边可能不一样。默认推 state.json 这份；要推导出那份就 gzh_render 传 markdownFrom="saved"。',
         }
       }
-      throw fail(`action「${args.action}」不认识`, '只能是 list 或 read')
+      throw fail(`action「${args.action}」不认识`, '只能是 list 或 read', 'action_unknown')
     },
   })
 
@@ -764,13 +780,13 @@ export function registerTools(ctx, deps) {
       const sourceWarnings = []
       const sources = ['itemId', 'markdown', 'markdownPath'].filter(key => String(args[key] ?? '') !== '')
       if (sources.length !== 1) {
-        throw fail('文章来源必须三选一：itemId / markdown / markdownPath', `传了 ${sources.length} 个`)
+        throw fail('文章来源必须三选一（itemId / markdown / markdownPath）', `传了 ${sources.length} 个`, 'article_source_ambiguous')
       }
       if (args.itemId !== undefined && String(args.itemId) !== '') {
         const item = desk.read(args.itemId)
         const fromSaved = String(args.markdownFrom ?? '') === 'saved'
         if (fromSaved && item.savedMarkdown === '') {
-          throw fail(`条目「${item.id}」的 savedPath 里没找到导出的 .md`, '去掉 markdownFrom 用 state.json 里的正文，或先在工作台点导出')
+          throw fail(`条目「${item.id}」的 savedPath 里没找到导出的 .md`, '去掉 markdownFrom 用 state.json 里的正文，或先在工作台点导出', 'saved_md_missing')
         }
         markdown = fromSaved ? item.savedMarkdown : item.markdown
         markdownSource = {
@@ -791,7 +807,7 @@ export function registerTools(ctx, deps) {
         if (explicitTitle === '') { titleFallback = item.title; titleFallbackFrom = '工作台条目标题' }
         cover = item.cover
       } else if (args.markdownPath !== undefined && String(args.markdownPath) !== '') {
-        if (!existsSync(args.markdownPath)) throw fail(`读不到 Markdown 文件：${args.markdownPath}`)
+        if (!existsSync(args.markdownPath)) throw fail(`读不到 Markdown 文件：${args.markdownPath}`, '确认路径存在，或直接传 markdown', 'markdown_unreadable')
         markdown = readFileSync(args.markdownPath, 'utf8')
         markdownSource = { from: 'markdownPath', path: args.markdownPath, bytes: Buffer.byteLength(markdown, 'utf8') }
         imageBaseDir = dirname(args.markdownPath)
@@ -800,7 +816,7 @@ export function registerTools(ctx, deps) {
         markdown = String(args.markdown)
         markdownSource = { from: 'markdown', path: '', bytes: Buffer.byteLength(markdown, 'utf8') }
       }
-      if (markdown.trim() === '') throw fail('正文是空的')
+      if (markdown.trim() === '') throw fail('正文是空的', '换一篇有正文的，或检查这个 itemId 是不是空条目', 'markdown_empty')
 
       // ── 配图规划：定下哪张当封面、剩下的插图插在哪一节后面 ───────────────
       // 必须在 parseArticle 之前：插出来的 `![]()` 要走正常的上传 + 渲染链路，
@@ -848,7 +864,7 @@ export function registerTools(ctx, deps) {
       // 以前来源标题在解析之前就顶上了正文里的 `#`，而解析器认「标题已知」后会把每个 `#` 行丢掉——
       // 用户写在稿子里的标题就这样从正文里悄悄消失，两头都没了。
       if (parsed.title === '') {
-        if (titleFallback === '') throw fail('没有标题：正文里没有 # 一级标题，也没传 title')
+        if (titleFallback === '') throw fail('没有标题：正文里没有 # 一级标题', '传 title，或给正文加一行 # 一级标题', 'title_missing')
         parsed.title = titleFallback
         sourceWarnings.push(`标题取自${titleFallbackFrom}「${titleFallback}」（正文里没有 \`#\` 一级标题）。要用它自己的标题：正文开头写一行 \`# 标题\`，或调本工具时传 title。`)
       }
@@ -1116,34 +1132,34 @@ export function registerTools(ctx, deps) {
     },
     async execute(args) {
       const account = resolveAccount(args.account, { needSecret: true })
-      if (!existsSync(args.htmlPath)) throw fail(`读不到 HTML：${args.htmlPath}`, '先跑 gzh_render')
+      if (!existsSync(args.htmlPath)) throw fail(`读不到 HTML：${args.htmlPath}`, '先跑 gzh_render', 'html_unreadable')
       const content = readFileSync(args.htmlPath, 'utf8')
       const htmlSha = createHash('sha256').update(content, 'utf8').digest('hex')
       // 闸 1 · 形状：排版产物的最外层就是那一个 <section>。带外壳的预览文件推出去，
       // 公众号里就变成一整页没样式的裸内容 —— 以前就是这么翻车的。
       if (!/^<section/.test(content.trim()) && args.allowRawHtml !== true) {
-        throw fail('要推的东西不是排版产物（应以内层 <section> 开头）', '用 gzh_render 返回的 file；别用 previewFile / preview-*.html，也不要手贴 HTML')
+        throw fail('要推的不是排版产物', '用 gzh_render 返回的 file（不是 previewFile）', 'draft_not_rendered')
       }
       // 闸 2 · 来源：必须对得上一次 gzh_render。谁都能塞一段 HTML 进来是根因，
       // 现在得说清它是哪一次渲染出来的，并且内容没被改过、没串号。
       const render = String(args.renderId ?? '') === '' ? null : store.findRender(args.renderId)
       if (render === null && args.allowRawHtml !== true) {
-        throw fail('renderId 缺失或找不到，无法证明这份 HTML 出自排版渲染', '把 gzh_render 返回的 renderId 一起传进来；确实要推手改过的 HTML 就带 allowRawHtml=true 和 reason')
+        throw fail('renderId 缺失，无法证明出自排版渲染', '把 renderId 一起传进来；手改过的 HTML 带 allowRawHtml=true + reason', 'draft_render_missing')
       }
       if (render !== null && render.sha !== htmlSha) {
-        throw fail(`renderId「${render.renderId}」与 htmlPath 内容对不上（渲染后文件被改过，或路径指错）`, '重新 gzh_render，用新返回的 file + renderId')
+        throw fail('renderId 与 htmlPath 内容对不上', '文件被改过或路径指错：重新 gzh_render 用新的 file + renderId', 'draft_render_mismatch')
       }
       if (render !== null && String(render.account ?? '') !== account.key) {
-        throw fail(`这份渲染是给「${render.account}」排的，现在要推到「${account.key}」`, '换号请重新渲染：皮肤、落款、资料领取都不一样')
+        throw fail(`这份渲染是给「${render.account}」排的，现在要推到「${account.key}」`, '换号请重新渲染：皮肤、落款、资料领取都不一样', 'render_account_mismatch')
       }
-      if (args.allowRawHtml === true && String(args.reason ?? '').trim() === '') throw fail('allowRawHtml=true 必须带 reason', '写清为什么要绕过渲染台账')
+      if (args.allowRawHtml === true && String(args.reason ?? '').trim() === '') throw fail('allowRawHtml=true 必须带 reason', '写清为什么要绕过渲染台账', 'reason_required')
 
       const title = String(args.title ?? '').trim()
-      if (title === '') throw fail('缺少 title', '把 gzh_render 返回的 title 传进来')
+      if (title === '') throw fail('缺少 title', '把 gzh_render 返回的 title 传进来', 'title_missing')
       // 64 / 120 都按「字」算：emoji 在 String.length 里是 2，会把合法标题判成超长。
-      if (textLength(title) > 64) throw fail(`标题 ${textLength(title)} 字，超过微信 64 字上限`, '改短再渲染')
+      if (textLength(title) > 64) throw fail(`标题 ${textLength(title)} 字，超过微信 64 字上限`, '改短再渲染', 'title_over_hard')
       const author = String(args.author ?? account.author ?? '').trim()
-      if (author === '') throw fail('缺少 author', 'push 传 author，或给账号配 author（产线脚本也是这么 fail-close 的）')
+      if (author === '') throw fail('缺少 author', 'push 传 author，或给账号配 author（产线脚本也是这么 fail-close 的）', 'author_missing')
       /**
        * 摘要的优先级和封面那道闸保持一致：push 显式传 > 这次渲染定下的（台账里记着）
        * > 账号默认 > 按 Markdown 现摘一段。
@@ -1177,9 +1193,9 @@ export function registerTools(ctx, deps) {
       }
       // autoDigest 开着还走到这里，说明不是没开开关，而是这份渲染认不出它用的是哪份正文
       // （多半是摘要进台账之前存的渲染记录）——提示要照着真实原因说，否则人只会去翻那个本来就开着的开关。
-      if (digest === '') throw fail('缺少 digest（摘要）', cfg().autoDigest === true
-        ? '这份渲染的台账里没有摘要，插件也认不出它用的是哪份正文（早于摘要兜底的渲染记录就是这样）：重新 gzh_render 一次就定下来并记进台账；也可以 push 传 digest，或 gzh_account_set 给这个号配默认摘要'
-        : '重新 gzh_render 就把摘要定下来了（账号默认摘要，没有就摘正文第一段）；也可以 push 传 digest，或 gzh_account_set 给这个号配默认摘要，或在插件配置里打开 autoDigest')
+      if (digest === '') throw fail('缺少摘要（digest）', cfg().autoDigest === true
+        ? '重新 gzh_render 会定下摘要；也可 push 传 digest 或给账号配默认摘要'
+        : 'push 传 digest，或给账号配默认摘要，或打开 autoDigest', 'draft_digest_missing')
       // 截断同样按码点：按 UTF-16 切会切在 emoji 中间，摘要里就多出一个乱码字符。
       if (textLength(digest) > 120) digest = clampText(digest, 120)
 
@@ -1188,8 +1204,9 @@ export function registerTools(ctx, deps) {
       if (audit.findings.length > 0 && args.force !== true) {
         const list = audit.findings.slice(0, 5).map(item => `${item.kind === 'image' ? '图' : '链接'} ${item.value} —— ${item.why}`)
         throw fail(
-          `正文里有 ${audit.findings.length} 处微信会静默处理掉的东西：\n${list.join('\n')}`,
-          '配图请用 gzh_render 上传（会换成 mmbiz 图床地址）；链接改成贴图或放「阅读原文」。确认这些链接你的号能点，就带 force=true 和 reason',
+          `正文里有 ${audit.findings.length} 处微信会静默处理掉的内容：\n${list.join('\n')}`,
+          '图片走 gzh_render 上传；外链删掉或放「阅读原文」。确认能点带 force + reason',
+          'draft_unsafe_content',
         )
       }
 
@@ -1201,22 +1218,22 @@ export function registerTools(ctx, deps) {
       const thumbFrom = String(args.thumbMediaId ?? '') !== '' ? 'push 参数'
         : (String(render?.thumbMediaId ?? '') !== '' ? `渲染时定下的封面（${render.coverFrom === 'auto' ? '工作台封面或自动挑的' : '你传的 cover'}）` : '账号默认 thumbMediaId')
       if (thumb === '' && args.force !== true) {
-        throw fail('这篇没有封面图，不给推', '重新 gzh_render 就会自动带上（工作台登记的 cover，没登记就从配图里挑一张）；也可以 push 传 thumbMediaId，或 gzh_account_set 配个账号默认封面。确实要推无封面版，带 force=true 和 reason')
+        throw fail('这篇没有封面，不给推', '重新 gzh_render 会自动带封面；或 push 传 thumbMediaId，无封面带 force + reason', 'draft_thumb_missing')
       }
       // 闸 5 · 正文插图：渲染时明明登记了配图，正文里却一张都没进去，十有八九是走了
       // 「只渲染（不上传图床）」——推出去就是一篇纯文字草稿，这个坑我们真踩过。
       const bodyImages = Number(render?.bodyImages ?? -1)
       if (render !== null && bodyImages === 0 && Number(render.images ?? 0) > 0 && args.force !== true) {
-        throw fail(`这次渲染登记了 ${render.images} 张配图，正文里却一张都没有（多半是 upload=false 只渲染，图没上传图床）`, '重新 gzh_render 上传配图（面板点「渲染并上传配图」）；就是要推无图版，带 force=true 和 reason')
+        throw fail(`渲染登记了 ${render.images} 张配图，正文里一张都没有`, '重新 gzh_render 上传配图；推无图版带 force + reason', 'draft_body_no_image')
       }
 
       const identity = { account: account.key, title, content }
       const fp = store.fingerprint(identity)
       const prior = store.readLedger().find(entry => entry.fingerprint === fp)
       if (prior !== undefined && args.force !== true) {
-        throw fail(`这篇已经推过一次（${prior.at}，草稿 media_id=${prior.mediaId}）`, '重复草稿是线上事故。确认要再推一份，就带 force=true 和 reason')
+        throw fail(`这篇已推过（${prior.at}，media_id=${prior.mediaId}）`, '确认要再推一份带 force + reason', 'draft_duplicate')
       }
-      if (args.force === true && String(args.reason ?? '').trim() === '') throw fail('force=true 必须带 reason', '写清为什么重复推')
+      if (args.force === true && String(args.reason ?? '').trim() === '') throw fail('force=true 必须带 reason', '写清为什么绕过这道闸', 'reason_required')
 
       const client = createClient({
         baseUrl: account.proxyUrl, token: account.proxyToken,
@@ -1241,8 +1258,9 @@ export function registerTools(ctx, deps) {
         }
         if (draftBox.checked && draftBox.hits.length > 0 && args.force !== true) {
           throw fail(
-            `草稿箱里已经有 ${draftBox.hits.length} 条同名草稿：${draftBox.hits.map(hit => `${hit.mediaId}（${hit.title}）`).join('、')}`,
-            '本插件的台账只记得自己推过的，产线/后台推的看不见。要么先去后台删掉旧草稿，要么确认要再建一条就带 force=true 和 reason',
+            `草稿箱里有 ${draftBox.hits.length} 条同名草稿：${draftBox.hits.map(hit => `${hit.mediaId}（${hit.title}）`).join('、')}`,
+            '台账只记得本插件推的；先删旧草稿，确认要再建带 force + reason',
+            'draftbox_duplicate',
           )
         }
       }
@@ -1256,8 +1274,8 @@ export function registerTools(ctx, deps) {
         })
       } catch (cause) {
         // 失败也要留痕：能区分「明确被微信拒绝」和「请求发出去但没拿到 media_id」
-        store.appendLedger({ fingerprint: fp, account: account.key, title, htmlPath: args.htmlPath, renderId: render?.renderId ?? '', rawHtml: args.allowRawHtml === true, mediaId: null, error: cause.message, hint: cause.hint ?? '', endpoint: client.endpoint, bytes: Buffer.byteLength(content, 'utf8'), audit: audit.findings, draftBox: draftBox.hits, thumbMediaId: thumb, bodyImages, digest, digestFrom })
-        throw fail(cause.message, (cause.hint ?? '') + ' 先别重推：用 gzh_draft_verify 看草稿箱里到底有没有建出来。')
+        store.appendLedger({ fingerprint: fp, account: account.key, title, htmlPath: args.htmlPath, renderId: render?.renderId ?? '', rawHtml: args.allowRawHtml === true, mediaId: null, error: cause.conclusion ?? cause.message, hint: cause.hint ?? '', endpoint: client.endpoint, bytes: Buffer.byteLength(content, 'utf8'), audit: audit.findings, draftBox: draftBox.hits, thumbMediaId: thumb, bodyImages, digest, digestFrom })
+        throw fail(cause.conclusion ?? cause.message, `${cause.hint ?? ''} 先别重推：用 gzh_draft_verify 核对草稿箱。`, cause.code ?? '')
       }
       store.appendLedger({ fingerprint: fp, account: account.key, title, htmlPath: args.htmlPath, renderId: render?.renderId ?? '', rawHtml: args.allowRawHtml === true, mediaId, endpoint: client.endpoint, bytes: Buffer.byteLength(content, 'utf8'), forced: args.force === true, reason: args.reason ?? '', audit: audit.findings, draftBox: draftBox.hits, comment: commentSetting(account, args), thumbMediaId: thumb, coverFrom: thumbFrom, bodyImages, digest, digestFrom })
       return {
@@ -1325,7 +1343,7 @@ export function registerTools(ctx, deps) {
         ? args.images.map(path => String(path ?? '')).map(path => path.trim()).filter(path => path !== '')
         : []
       if (wantedItem === '' && explicit.length === 0) {
-        throw fail('不知道该用哪些图', '传 itemId（用自媒体工作台条目的配图，gzh_media_desk action=list 可查），或传 images 给一组本地图片路径')
+        throw fail('不知道该用哪些图', '传 itemId（工作台条目配图）或 images（本地图片路径）', 'sticker_no_image_source')
       }
 
       // 条目只读一次：选图、标题、说明三处都要用它，读三遍既慢，还可能读到不同版本。
@@ -1378,7 +1396,7 @@ export function registerTools(ctx, deps) {
         }
       }
       if (picked.length === 0) {
-        throw fail('一张能用的图都没有', `跳过的 ${skipped.length} 张：\n${skipped.map(row => `${row.src || '（无）'} —— ${row.note}`).join('\n') || '（没有跳过记录，说明选图清单是空的）'}`)
+        throw fail('没有可用的配图', `明细：跳过 ${skipped.length} 张\n${skipped.map(row => `${row.src || '（无）'} —— ${row.note}`).join('\n') || '（没有跳过记录，选图清单是空的）'}`, 'sticker_no_images')
       }
 
       // ---- 排除与封面挪位：先动集合，再谈张数（闸门要管的是最终真要发的那几张） ----
@@ -1395,14 +1413,15 @@ export function registerTools(ctx, deps) {
           if (hit === undefined) {
             // 排除没排掉是危险方向：用户以为那张图没了。宁可报错，也不发一条「本该排掉」的贴图。
             throw fail(
-              `dropImages 里的「${want}」对不上这次的任何一张图`,
-              `现在选中的是（1 基）：${picked.map((row, i) => `${i + 1}.${row.fileName}`).join('、')}；被排除过的：${dropped.map(row => row.fileName).join('、') || '（无）'}`,
+              `dropImages「${want}」不在选中的图里`,
+              `明细：现选 ${picked.map((row, i) => `${i + 1}.${row.fileName}`).join('、')}；已排除 ${dropped.map(row => row.fileName).join('、') || '无'}`,
+              'sticker_drop_not_found',
             )
           }
           picked.splice(picked.indexOf(hit), 1)
           dropped.push({ fileName: hit.fileName, reason: `dropImages=${want}` })
         }
-        if (picked.length === 0) throw fail('排除后一张图都不剩', 'dropImages 少排几张，或者干脆换一批图（images / itemId）')
+        if (picked.length === 0) throw fail('排除后没有配图', 'dropImages 少排几张，或换一批图（images / itemId）', 'sticker_all_dropped')
       }
       // coverIndex 不走 numArg：它会把越界值悄悄夹到边界，等于把「指错封面」变成「随机选一张封面」。
       const coverRaw = args.coverIndex === undefined || args.coverIndex === null ? '' : String(args.coverIndex).trim()
@@ -1411,8 +1430,9 @@ export function registerTools(ctx, deps) {
         const want = Number(coverRaw)
         if (!Number.isInteger(want) || want < 1 || want > picked.length) {
           throw fail(
-            `coverIndex=${coverRaw} 不在范围内`,
-            `这次要发 ${picked.length} 张图，coverIndex 填 1~${picked.length}（1 基，按 dropImages 排除之后的顺序数；不填就是第一张当封面）`,
+            `coverIndex=${coverRaw} 超出 1~${picked.length}`,
+            '按 dropImages 排除后的顺序数（1 基）；不填即第一张当封面',
+            'sticker_cover_index_range',
           )
         }
         coverIndex = want
@@ -1426,10 +1446,11 @@ export function registerTools(ctx, deps) {
       // ---- 张数：先上限（微信的天花板）再下限（我们的口径），文案里两档都要出现 ----
       if (picked.length > rules.maxImages) {
         throw fail(
-          `选中 ${picked.length} 张图，超过这次允许的 ${rules.maxImages} 张（来自${sources.maxImages || '内置默认'}；微信贴图硬上限 ${WECHAT_STICKER.imageMax} 张）`,
+          `贴图 ${picked.length} 张，超过上限 ${rules.maxImages} 张${ruleFrom(sources.maxImages, `微信硬上限 ${WECHAT_STICKER.imageMax} 张`)}`,
           rules.maxImages >= WECHAT_STICKER.imageMax
-            ? `挑出真正要发的 ≤${WECHAT_STICKER.imageMax} 张（images 显式列出来，或 dropImages 排掉几张），或者分两条贴图发`
-            : `少挑几张；要长期放宽就调该层的 maxImages（天花板仍是微信的 ${WECHAT_STICKER.imageMax} 张），只放宽这一次用 maxImages 参数`,
+            ? 'dropImages 排掉几张，或拆成两条贴图发'
+            : 'dropImages 排掉几张；本次放宽用 maxImages 参数，长期改该层配置',
+          'sticker_images_over_max',
         )
       }
       // 图数下限是我们自己定的规范（微信 1 张就发得出去），所以文案里要讲清「凭什么拦你」，
@@ -1438,30 +1459,33 @@ export function registerTools(ctx, deps) {
         const source = sources.minImages || '内置默认'
         if (args.force !== true) {
           throw fail(
-            `只有 ${picked.length} 张能用的图，少于每条贴图要求的 ${rules.minImages} 张（来自${source}；微信 ${WECHAT_STICKER.imageMin} 张就发得出去，所以这是我们自己的闸门）`,
+            `只有 ${picked.length} 张可用图，不足每条 ${rules.minImages} 张${ruleFrom(source, `微信 ${WECHAT_STICKER.imageMin} 张即可发`)}`,
             source === '本次调用参数'
-              ? '这一档是你这次自己传 minImages 定的：把图补上，或把参数改回这个号的常态；确实要发带 force=true 和 reason'
-              : `先分清是哪一种：稿子没配够图 → 补到 ${rules.minImages} 张再推；这个号的形式本来就不是 ${rules.minImages} 张（比如单图消息）→ 用 gzh_account_set 给该号配 sticker.minImages（面板 设置→账号→贴图规则），别每天勾 force 绕闸门。只放宽这一次：带 minImages 参数；临时插播：force=true + reason`,
+              ? '补图，或把 minImages 改回该号常态；越过请带 force + reason'
+              : `补图到 ${rules.minImages} 张；该号常态少图改 sticker.minImages，本次放宽用 minImages 参数`,
+            'sticker_images_under_min',
           )
         }
-        warnings.push(`只有 ${picked.length} 张图，不到规范 ${rules.minImages} 张（force 放行；这个号常态如此的话去改 sticker.minImages，别老勾 force）`)
+        warnings.push(`图数 ${picked.length} 张，低于规范 ${rules.minImages} 张（force 放行）`)
       }
 
       // ---- 标题：字数上限是可配的规范（微信硬上限 32，图文才是 64），绝不照搬图文那档 ----
       const title = (String(args.title ?? '').trim() !== '' ? String(args.title).trim() : String(item?.title ?? '').trim())
-      if (title === '') throw fail('缺少标题', '传 title，或者用带标题的 itemId')
+      if (title === '') throw fail('缺少标题', '传 title，或者用带标题的 itemId', 'title_missing')
       if (textLength(title) > WECHAT_STICKER.titleMax) {
         // 这一档没有 force 可绕：超 32 字微信自己就拒，放过去只是把清楚的理由换成一条看不懂的 45166。
         throw fail(
-          `标题 ${textLength(title)} 字，超过微信给贴图标题的硬上限 ${WECHAT_STICKER.titleMax} 字（图文才是 64 字）`,
-          '这一档绕不过去（force 也不行）：删到 32 字内；标题确实要长就改走 gzh_push_draft 推图文',
+          `标题 ${textLength(title)} 字，超过微信贴图硬上限 ${WECHAT_STICKER.titleMax} 字`,
+          '这一档 force 也绕不过：删短，或改走 gzh_push_draft 推图文',
+          'sticker_title_over_hard',
         )
       }
       if (textLength(title) > rules.titleMax) {
         if (args.force !== true) {
           throw fail(
-            `标题 ${textLength(title)} 字，超过贴图规范的 ${rules.titleMax} 字（来自${sources.titleMax || '内置默认'}；微信给贴图的硬上限是 ${WECHAT_STICKER.titleMax} 字，图文才是 64 字）`,
-            `贴图标题短才不会在信息流里折行：删到 ${rules.titleMax} 字内；这个号的贴图标题常态就是更长 → gzh_account_set 配 sticker.titleMax（上限仍是微信的 ${WECHAT_STICKER.titleMax}）；只放宽这一次 → titleMax 参数；标题本来就该长，说明这篇更适合走 gzh_push_draft 推图文`,
+            `标题 ${textLength(title)} 字，超过规范 ${rules.titleMax} 字${ruleFrom(sources.titleMax, `微信硬上限 ${WECHAT_STICKER.titleMax} 字`)}`,
+            `删到 ${rules.titleMax} 字内；本次放宽用 titleMax 参数，常态改 sticker.titleMax`,
+            'sticker_title_over_max',
           )
         }
         warnings.push(`标题 ${textLength(title)} 字，超过了规范 ${rules.titleMax} 字（force 放行，微信硬上限 ${WECHAT_STICKER.titleMax} 字之内）`)
@@ -1477,7 +1501,7 @@ export function registerTools(ctx, deps) {
         textFrom = text === '' ? '' : `条目正文（${deskMarkdownBytes} 字节 Markdown）洗成的纯文本`
       }
       if (text === '' && args.noText !== true) {
-        throw fail('贴图说明是空的', '传 content，或者用有正文的 itemId 让插件洗出说明；确实要推一条完全没有文字的纯图贴图，带 noText=true')
+        throw fail('贴图说明为空', '传 content 或用有正文的 itemId；纯图贴图带 noText=true', 'sticker_text_missing')
       }
       if (text === '') warnings.push('noText=true：这条贴图没有说明文字（官方文档写 content 必填，微信若报正文缺失，就补一句再推）')
       // 贴图放宽了「条目必须有正文」这道门（图配几句话本来就是贴图），但放宽不等于不看：
@@ -1492,8 +1516,9 @@ export function registerTools(ctx, deps) {
       if (textFindings.length > 0 && args.force !== true) {
         const label = { image: '图片标记', path: '图片路径', link: '站外链接' }
         throw fail(
-          `贴图说明里有 ${textFindings.length} 处不能推的东西：\n${textFindings.slice(0, 5).map(row => `${label[row.kind] ?? row.kind} 「${row.value}」 —— ${row.why}`).join('\n')}`,
-          '贴图正文只有纯文本：链接删掉或改成截图，图片一律走配图（images / 工作台条目），别写进说明；确认这些都能留，就带 force=true 和 reason',
+          `贴图说明里有 ${textFindings.length} 处不能推的内容：\n${textFindings.slice(0, 5).map(row => `${label[row.kind] ?? row.kind} 「${row.value}」 —— ${row.why}`).join('\n')}`,
+          '链接删掉或改截图，图片走配图；确认能留带 force + reason',
+          'sticker_text_unsafe',
         )
       }
       if (textLength(text) > rules.textMax && args.force !== true) {
@@ -1501,13 +1526,15 @@ export function registerTools(ctx, deps) {
           // 这一档不是「写长了」，是「这个号压根不写说明」——文案得把这两件事分开说，
           // 否则用户看到的是「超过 0 字」这种莫名其妙的报错。
           throw fail(
-            `这个号的贴图形式是纯图不写说明（textMax=0，来自${sources.textMax || '内置默认'}），这次带了 ${textLength(text)} 字说明`,
-            '纯图贴图就别传 content（面板勾「不要说明文字」＝noText=true）；这篇确实要写说明 → 用 textMax 参数临时放宽，或 gzh_account_set 改 sticker.textMax；确实按现在这样推就带 force=true 和 reason',
+            `贴图说明 ${textLength(text)} 字，该号贴图不写说明（textMax=0，${sources.textMax || '内置默认'}）`,
+            '去掉 content，或带 noText=true；这次要写文字用 textMax 参数',
+            'sticker_text_not_allowed',
           )
         }
         throw fail(
-          `贴图说明 ${textLength(text)} 字，超过 ${rules.textMax} 字（来自${sources.textMax || '内置默认'}；微信这一档没公开硬上限，所以完全按我们的口径）`,
-          '贴图在信息流里就是一张图配几句话：删短，或者这篇该走 gzh_push_draft 推图文；这个号常态说明更长 → gzh_account_set 配 sticker.textMax；只放宽这一次 → textMax 参数；确实要推就带 force=true 和 reason',
+          `贴图说明 ${textLength(text)} 字，超过 ${rules.textMax} 字${ruleFrom(sources.textMax, '此档无微信公开上限')}`,
+          '删短或改走 gzh_push_draft；本次用 textMax 参数，常态改账号 sticker.textMax',
+          'sticker_text_over_max',
         )
       }
 
@@ -1546,16 +1573,16 @@ export function registerTools(ctx, deps) {
         })
       })
       if (repeatImages.length > 0) {
-        warnings.push(`${repeatImages.length} 张图和这个号以前推过的贴图重复：${repeatImages.slice(0, 4).map(row => `${row.fileName}（${row.times} 次${row.lastPushedAt ? `，最近 ${row.lastPushedAt}` : ''}）`).join('；')}${repeatImages.length > 4 ? '…' : ''}。复用图本身省钱，但两条贴图几乎一样时通常该换图` + (repeatImages.length > alreadyUploaded ? '；重复不等于不占格以外的成本——没传过的还是会净增素材' : ''))
+        warnings.push(`${repeatImages.length} 张图与本号历史贴图重复：${repeatImages.slice(0, 4).map(row => `${row.fileName}（${row.times} 次${row.lastPushedAt ? `，最近 ${row.lastPushedAt}` : ''}）`).join('；')}${repeatImages.length > 4 ? '…' : ''}` + (repeatImages.length > alreadyUploaded ? '；没传过的仍会净增素材格' : ''))
       }
 
       const imageKey = sha12.join(',')
       const fp = store.fingerprint({ account: account.key, title, content: `${text}\n图:${imageKey}` })
       const prior = store.readLedger().find(entry => entry.fingerprint === fp)
       if (prior !== undefined && args.force !== true) {
-        throw fail(`这条贴图已经推过一次（${prior.at}，草稿 media_id=${prior.mediaId}）`, '重复草稿是线上事故。确认要再推一份，就带 force=true 和 reason')
+        throw fail(`这条贴图已推过（${prior.at}，media_id=${prior.mediaId}）`, '确认要再推一份带 force + reason', 'sticker_duplicate')
       }
-      if (args.force === true && String(args.reason ?? '').trim() === '') throw fail('force=true 必须带 reason', '写清为什么要绕过这道闸')
+      if (args.force === true && String(args.reason ?? '').trim() === '') throw fail('force=true 必须带 reason', '写清为什么要绕过这道闸', 'reason_required')
 
       const plan = {
         account: account.key,
@@ -1622,8 +1649,9 @@ export function registerTools(ctx, deps) {
         }
         if (draftBox.checked && draftBox.hits.length > 0 && args.force !== true) {
           throw fail(
-            `草稿箱里已经有 ${draftBox.hits.length} 条同名草稿：${draftBox.hits.map(hit => `${hit.mediaId}（${hit.title}｜${hit.articleType === 'newspic' ? '贴图' : '图文'}）`).join('、')}`,
-            '本插件的台账只记得自己推过的，产线/后台推的看不见。要么先去后台删掉旧草稿，要么确认要再建一条就带 force=true 和 reason',
+            `草稿箱里有 ${draftBox.hits.length} 条同名草稿：${draftBox.hits.map(hit => `${hit.mediaId}（${hit.title}·${hit.articleType === 'newspic' ? '贴图' : '图文'}）`).join('、')}`,
+            '台账只记得本插件推的；先删旧草稿，确认要再建带 force + reason',
+            'sticker_draftbox_duplicate',
           )
         }
       }
@@ -1643,7 +1671,7 @@ export function registerTools(ctx, deps) {
       if (uploaded.error !== undefined) {
         // 已经传上去的不回收（素材库没有可用的删除口），但缓存已经记下，重推只会再传失败这张。
         store.appendLedger({ fingerprint: fp, account: account.key, articleType: 'newspic', title, mediaId: null, error: uploaded.error, endpoint: client.endpoint, uploadedBeforeFail: uploaded.rows.length, images: picked.length, imageKey, imageShas: sha12, stickerRules: ruleSnapshot })
-        throw fail(uploaded.error, `停在这之前已上传 ${uploaded.rows.length} 张（都记进素材缓存了，重推会复用，不会重复占名额）。materials.json：${store.materialsFile}`)
+        throw fail(uploaded.error, `已上传的 ${uploaded.rows.length} 张已记入素材缓存，重推复用；materials.json：${store.materialsFile}`, 'sticker_upload_failed')
       }
 
       let mediaId = ''
@@ -1654,8 +1682,8 @@ export function registerTools(ctx, deps) {
           comment: commentSetting(account, args),
         })
       } catch (cause) {
-        store.appendLedger({ fingerprint: fp, account: account.key, articleType: 'newspic', title, mediaId: null, error: cause.message, hint: cause.hint ?? '', endpoint: client.endpoint, imageKey, imageShas: sha12, stickerRules: ruleSnapshot, images: uploaded.mediaIds.length, digest, digestFrom })
-        throw fail(cause.message, `${cause.hint ?? ''} 先别重推：用 gzh_draft_verify（articleType=newspic）回读看草稿箱里到底有没有建出来。`)
+        store.appendLedger({ fingerprint: fp, account: account.key, articleType: 'newspic', title, mediaId: null, error: cause.conclusion ?? cause.message, hint: cause.hint ?? '', endpoint: client.endpoint, imageKey, imageShas: sha12, stickerRules: ruleSnapshot, images: uploaded.mediaIds.length, digest, digestFrom })
+        throw fail(cause.conclusion ?? cause.message, `${cause.hint ?? ''} 先别重推：用 gzh_draft_verify（articleType=newspic）核对草稿箱。`, cause.code ?? '')
       }
 
       store.appendLedger({
@@ -1786,7 +1814,7 @@ export function registerTools(ctx, deps) {
       const count = Math.round(numArg(args.count, 10, 1, 20))
       const wantType = String(args.articleType ?? '').trim()
       if (wantType !== '' && wantType !== 'news' && wantType !== 'newspic') {
-        throw fail(`articleType 只认 news 或 newspic，收到「${wantType}」`, '图文=news，贴图=newspic；不关心类型就不传这个参数')
+        throw fail(`articleType 只认 news 或 newspic，收到「${wantType}」`, '图文=news，贴图=newspic；不关心类型就不传这个参数', 'verify_type_unknown')
       }
       const drafts = await client.listDrafts(0, count)
       const mediaId = String(args.mediaId ?? '')
@@ -1823,7 +1851,7 @@ export function registerTools(ctx, deps) {
     names: () => [...handlers.keys()],
     call: (name, args = {}) => {
       const handler = handlers.get(String(name ?? ''))
-      if (handler === undefined) throw fail(`没有这个动作：${String(name ?? '')}`, `可用动作：${[...handlers.keys()].join('、')}`)
+      if (handler === undefined) throw fail(`没有这个动作：${String(name ?? '')}`, `可用动作：${[...handlers.keys()].join('、')}`, 'action_unknown')
       return handler(args === null || typeof args !== 'object' ? {} : args)
     },
   }

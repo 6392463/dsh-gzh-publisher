@@ -90,9 +90,11 @@ window.__ModuleLoader__.load({
       '.gzh-chip--on{border-color:var(--dsw-alias-border-selected);background:var(--dsw-alias-interactive-bg-active);color:var(--dsw-alias-label-primary)}',
       '.gzh-chip i{width:6px;height:6px;border-radius:50%;background:var(--dsw-alias-border-l2);flex:none}',
       '.gzh-chip--on i{background:var(--dsw-alias-state-success-primary)}',
-      // 横幅：一行结论 + 一个关闭键；失败可以换行（那是给人照着修的正文）。
+      // 横幅：一行结论 + 一行下一步 + 一个关闭键。两段各管一件事，绝不拼成一句长话。
       '.gzh-alert{display:flex;align-items:flex-start;gap:8px;padding:7px 10px;border-radius:8px;font-size:12.5px;line-height:1.5;word-break:break-word}',
       '.gzh-alert>span:first-child{flex:1;min-width:0;white-space:pre-wrap}',
+      // 下一步（或明细）：同一条告警里颜色压一档，人先读结论，要修再看第二行。
+      '.gzh-alert-hint{display:block;margin-top:4px;padding-top:4px;border-top:1px dashed currentColor;font-weight:400;opacity:.8}',
       '.gzh-alert button{background:transparent;border:0;color:inherit;font:inherit;font-size:15px;line-height:1.1;padding:0 2px;opacity:.55;cursor:pointer}',
       '.gzh-alert button:hover{opacity:1}',
       '.gzh-alert--ok{color:var(--dsw-alias-state-success-primary);background:var(--dsw-alias-state-success-tertiary)}',
@@ -706,7 +708,7 @@ window.__ModuleLoader__.load({
             : (next.config?.defaultAccount || (next.accounts ?? [])[0]?.key || ''))
           if (Array.isArray(next.articles)) setSnapshot(current => ({ ...current, articles: next.articles }))
         } catch (cause) {
-          setAlert({ level: 'err', text: `加载失败：${cause.message}${cause.hint ? `｜${cause.hint}` : ''}（宿主刚重启过就刷新页面）` })
+          setAlert({ level: 'err', text: `加载失败：${cause.message}`, hint: `${cause.hint ? `${cause.hint}\n` : ''}宿主刚重启过就刷新页面` })
         }
       }, [])
 
@@ -746,7 +748,7 @@ window.__ModuleLoader__.load({
           const warn = Array.isArray(result.warnings) && result.warnings.length > 0
           setAlert({ level: warn ? 'warn' : 'ok', text: describe(kind, result) })
         } catch (cause) {
-          setAlert({ level: 'err', text: `${kind}失败：${cause.message}${cause.hint ? `｜${cause.hint}` : ''}` })
+          setAlert({ level: 'err', text: `${kind}失败：${cause.message}`, hint: String(cause.hint ?? '') })
         } finally {
           setBusy('')
         }
@@ -932,7 +934,8 @@ window.__ModuleLoader__.load({
         accounts.length === 0 && snapshot.enabled !== false && hintBar('warn', 'noaccount', '还没有账号：设置 → 新建账号，填 key、显示名、appid、appsecret。'),
 
         alert !== null && h('div', { className: `gzh-alert gzh-alert--${alert.level}` },
-          h('span', {}, alert.text),
+          h('span', {}, alert.text,
+            String(alert.hint ?? '') !== '' && h('span', { className: 'gzh-alert-hint' }, alert.hint)),
           h('button', { title: '收起', onClick: () => setAlert(null) }, '×')),
 
         h('div', { className: 'gzh-body' },
@@ -1030,7 +1033,7 @@ window.__ModuleLoader__.load({
                       await navigator.clipboard.writeText(preview.html)
                       setAlert({ level: 'ok', text: `已复制 HTML 源码（${fmtBytes(preview.html.length)}）` })
                     } catch (cause) {
-                      setAlert({ level: 'warn', text: `复制失败：${cause.message}｜浏览器不给剪贴板权限时，直接打开文件另存 ${shortPath(preview.file)}` })
+                      setAlert({ level: 'warn', text: `复制失败：${cause.message}`, hint: `浏览器不给剪贴板权限时，直接打开文件另存 ${shortPath(preview.file)}` })
                     }
                   },
                 }, '复制 HTML')),
@@ -1286,7 +1289,7 @@ window.__ModuleLoader__.load({
           // 令牌是每次激活换一个新的，只有 /bootstrap 能拿到新的。
           reload: () => load(false),
           onNotify: text => setAlert({ level: 'ok', text }),
-          onError: (kind, cause) => setAlert({ level: 'err', text: `${kind}失败：${cause.message}${cause.hint ? `｜${cause.hint}` : ''}` }),
+          onError: (kind, cause) => setAlert({ level: 'err', text: `${kind}失败：${cause.message}`, hint: String(cause.hint ?? '') }),
           onClose: () => { setSettingsOpen(false); load(true) },
         }))
     }
