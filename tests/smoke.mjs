@@ -1852,6 +1852,13 @@ check('Client 不写死颜色（暗色主题才跟得上）', colorLiterals.leng
 const badTokens = [...clientSource.matchAll(/var\(\s*(--[a-z0-9-]+)/g)].map(m => m[1])
   .filter(name => !name.startsWith('--dsw-alias-') && !name.startsWith('--dsw-specific-') && !name.startsWith('--dsh-'))
 check('只用 --dsw-alias-* / --dsw-specific-* / --dsh-* 变量', badTokens.length === 0, badTokens.join(','))
+// 报错横幅曾经整块铺红底（state-error-secondary），暗色下最刺眼；这里钉住「红字 + 描边、底色跟主题」。
+const errAlertRule = clientSource.match(/\.gzh-alert--err\{([^}]*)\}/)?.[1] ?? ''
+check('报错横幅不铺色底：红字 + 同色描边，底色透明承自面板',
+  errAlertRule.includes('background:transparent') && errAlertRule.includes('border-color:currentColor')
+    && !/\.gzh-alert--err\{[^}]*background:var\(--dsw-alias-state-/.test(clientSource), errAlertRule || 'missing .gzh-alert--err')
+check('三种横幅盒子等高：基类自带一条透明边框，切换时不跳版',
+  /\.gzh-alert\{[^}]*border:1px solid transparent/.test(clientSource), 'no transparent border on .gzh-alert')
 check('Client 不 import 宿主包（页面模块表里没有）', !/(^|\n)\s*import\s+.*from/.test(clientSource) && !/dsh-client-ui-/.test(clientSource))
 
 let clientManifest = null

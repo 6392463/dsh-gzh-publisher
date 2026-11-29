@@ -91,7 +91,8 @@ window.__ModuleLoader__.load({
       '.gzh-chip i{width:6px;height:6px;border-radius:50%;background:var(--dsw-alias-border-l2);flex:none}',
       '.gzh-chip--on i{background:var(--dsw-alias-state-success-primary)}',
       // 横幅：一行结论 + 一行下一步 + 一个关闭键。两段各管一件事，绝不拼成一句长话。
-      '.gzh-alert{display:flex;align-items:flex-start;gap:8px;padding:7px 10px;border-radius:8px;font-size:12.5px;line-height:1.5;word-break:break-word}',
+      // 边框先给一条全透明的：三种横幅盒子等高，成功↔报错来回切时不跳版。
+      '.gzh-alert{display:flex;align-items:flex-start;gap:8px;padding:7px 10px;border:1px solid transparent;border-radius:8px;font-size:12.5px;line-height:1.5;word-break:break-word}',
       '.gzh-alert>span:first-child{flex:1;min-width:0;white-space:pre-wrap}',
       // 下一步（或明细）：同一条告警里颜色压一档，人先读结论，要修再看第二行。
       '.gzh-alert-hint{display:block;margin-top:4px;padding-top:4px;border-top:1px dashed currentColor;font-weight:400;opacity:.8}',
@@ -99,7 +100,9 @@ window.__ModuleLoader__.load({
       '.gzh-alert button:hover{opacity:1}',
       '.gzh-alert--ok{color:var(--dsw-alias-state-success-primary);background:var(--dsw-alias-state-success-tertiary)}',
       '.gzh-alert--warn{color:var(--dsw-alias-state-warn-primary);background:var(--dsw-alias-state-warn-tertiary)}',
-      '.gzh-alert--err{color:var(--dsw-alias-state-error-primary);background:var(--dsw-alias-state-error-secondary)}',
+      // 报错不给红底：整块铺红在暗色主题下最刺眼，也吃掉了卡片的层次感。
+      // 红字 + 红描边就够表示严重度了，底色跟面板走（透明 = 承自卡片/面板自己的底色）。
+      '.gzh-alert--err{color:var(--dsw-alias-state-error-primary);background:transparent;border-color:currentColor}',
       // 下一步：面板自己说「现在点哪个」，那些「先…再…」的说明书就不用常驻版面了。
       '.gzh-next{display:flex;align-items:center;gap:7px;padding:2px 0 8px;font-size:12px;color:var(--dsw-alias-label-secondary)}',
       '.gzh-next i{width:6px;height:6px;border-radius:50%;background:var(--dsw-alias-border-selected);flex:none}',
